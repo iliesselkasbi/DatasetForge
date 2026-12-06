@@ -68,7 +68,7 @@ function splitIntoBlocks(text: string): string[] {
 }
 
 export function createChunks(
-  sources: SourceFile[],
+  sources: Array<Pick<SourceFile, "id" | "name"> & { cleanedText: string }>,
   config: ChunkConfig,
 ): TextChunk[] {
   const output: TextChunk[] = [];
@@ -89,6 +89,7 @@ export function createChunks(
       if (tokenCount >= config.minTokens) {
         output.push({
           id: `${source.id}-${output.length}`,
+          sourceId: source.id,
           sourceName: source.name,
           text,
           tokenCount,

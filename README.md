@@ -37,7 +37,7 @@ Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/bui
 
 ## DatasetForge
 
-DatasetForge turns PDF, Markdown, plain-text, and Word documents into datasets for language-model training. PDF and DOCX parsing, text cleanup, personal-data scrubbing, token-aware chunking, deduplication, offline row generation, and dataset export happen in the browser. The synthesis endpoint receives only small batches of extracted text; raw files are never uploaded.
+DatasetForge turns PDF, EPUB, Markdown, plain-text, and Word documents into datasets for language-model training. PDF/EPUB and DOCX parsing, text cleanup, personal-data scrubbing, token-aware chunking, deduplication, offline row generation, and dataset export happen in a browser Web Worker. Processing has no app-imposed file-size or page-count limit. The synthesis endpoint receives only batches of up to three extracted chunks; raw files and full books are never uploaded.
 
 ### Run locally
 

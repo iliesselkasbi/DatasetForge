@@ -13,8 +13,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "DatasetForge — PDF & Notes to LLM Dataset",
-  description: "Turn PDFs, notes, and documents into clean, fine-tuning-ready datasets.",
+  title: "DatasetForge — Browser Dataset Builder",
+  description: "Build clean training datasets from PDFs, EPUBs, and notes in your browser.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

@@ -40,8 +40,11 @@ export function cleanText(
     .replace(/[“”„]/g, '"')
     .replace(/[‘’]/g, "'")
     .replace(/[–—]/g, "-")
-    .replace(/([a-zA-Z])-\s*\n\s*([a-zA-Z])/g, "$1$2")
     .replace(/\r\n?/g, "\n");
+
+  if (config.dehyphenate) {
+    text = text.replace(/([a-zA-Z])-\s*\n\s*([a-zA-Z])/g, "$1$2");
+  }
 
   if (repeatedLines.size) {
     text = text

@@ -13,7 +13,7 @@ const requestSchema = z.object({
   chunks: z.array(z.object({
     id: z.string().min(1).max(200),
     sourceName: z.string().min(1).max(500),
-    text: z.string().min(1).max(40_000),
+    text: z.string().min(1),
   })).min(1).max(3),
 });
 const providerSchema = z.enum(["google", "groq", "openrouter", "openai", "anthropic", "custom"]);
@@ -74,9 +74,6 @@ export async function POST(request: Request) {
   let payload: unknown;
   try {
     const raw = await request.text();
-    if (raw.length > 120_000) {
-      return Response.json({ error: "Batch is too large; send fewer or shorter chunks." }, { status: 413 });
-    }
     payload = JSON.parse(raw);
   } catch {
     return Response.json({ error: "Request body must be valid JSON." }, { status: 400 });

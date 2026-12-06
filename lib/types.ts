@@ -3,16 +3,17 @@ export type DatasetFormat = "pretraining" | "alpaca" | "sharegpt";
 export interface SourceFile {
   id: string;
   name: string;
-  kind: "pdf" | "notes";
-  rawText: string;
-  cleanedText: string;
+  kind: "pdf" | "epub" | "notes";
   pageCount?: number;
-  pages?: string[];
+  characterCount: number;
+  chunkCount: number;
 }
 
 export interface CleaningConfig {
   removeHeaders: boolean;
   removeUrls: boolean;
+  dehyphenate: boolean;
+  deduplicate: boolean;
   scrubPii: boolean;
 }
 
@@ -24,10 +25,54 @@ export interface ChunkConfig {
 
 export interface TextChunk {
   id: string;
+  sourceId: string;
   sourceName: string;
   text: string;
   tokenCount: number;
 }
+
+export interface PipelineResult {
+  sources: SourceFile[];
+  chunks: TextChunk[];
+  duplicatesRemoved: number;
+  errors: string[];
+}
+
+export type PipelineRequest =
+  | {
+      requestId: number;
+      type: "process-files";
+      files: File[];
+      cleaning: CleaningConfig;
+      chunking: ChunkConfig;
+    }
+  | {
+      requestId: number;
+      type: "add-text";
+      id: string;
+      name: string;
+      text: string;
+      cleaning: CleaningConfig;
+      chunking: ChunkConfig;
+    }
+  | {
+      requestId: number;
+      type: "configure" | "remove-source";
+      sourceId?: string;
+      cleaning: CleaningConfig;
+      chunking: ChunkConfig;
+    }
+  | {
+      requestId: number;
+      type: "offline-rows";
+      format: Exclude<DatasetFormat, "pretraining">;
+    };
+
+export type PipelineResponse =
+  | { requestId: number; type: "progress"; message: string }
+  | { requestId: number; type: "result"; result: PipelineResult }
+  | { requestId: number; type: "rows"; rows: DatasetRow[] }
+  | { requestId: number; type: "error"; message: string };
 
 export interface DatasetRow {
   id: string;
