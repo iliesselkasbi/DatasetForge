@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { countTokens } from "@/lib/chunking/chunker";
 import { formatDataset } from "@/lib/export/formatters";
+import { extractEpub } from "@/lib/parsers/epub";
+import { extractPdf } from "@/lib/parsers/pdf";
 import type {
   CleaningConfig,
   ChunkConfig,
@@ -41,6 +43,12 @@ const providerChoices: Array<{ value: ProviderName; label: string; model: string
 
 const savedKeysKey = "datasetforge-provider-keys";
 const rowsPerPage = 50;
+interface PendingFile {
+  id: string;
+  name: string;
+  progress: string;
+}
+
 type PipelineJob = PipelineRequest extends infer Request
   ? Request extends { requestId: number }
     ? Omit<Request, "requestId">
@@ -128,6 +136,7 @@ export default function Home() {
   const [dragging, setDragging] = useState(false);
   const [processing, setProcessing] = useState(false);
   const [progress, setProgress] = useState("");
+  const [pendingFiles, setPendingFiles] = useState<PendingFile[]>([]);
   const [synthesizing, setSynthesizing] = useState(false);
   const [synthesisProgress, setSynthesisProgress] = useState(0);
   const [error, setError] = useState("");
@@ -158,9 +167,27 @@ export default function Home() {
 
   useEffect(() => {
     const pendingRequests = pendingRef.current;
-    const worker = new Worker(new URL("../workers/pipeline.worker.ts", import.meta.url), {
-      type: "module",
-    });
+    let worker: Worker;
+    try {
+      worker = new Worker(new URL("../workers/pipeline.worker.ts", import.meta.url), {
+        type: "module",
+      });
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : "Could not start the local processing worker.";
+      window.setTimeout(() => setError(message), 0);
+      return;
+    }
+
+    const failWorker = (failure: Error) => {
+      worker.terminate();
+      if (workerRef.current === worker) workerRef.current = null;
+      for (const pending of pendingRequests.values()) pending.reject(failure);
+      pendingRequests.clear();
+      setError(failure.message);
+      setProcessing(false);
+      setProgress("");
+    };
+
     workerRef.current = worker;
     worker.onmessage = (event: MessageEvent<PipelineResponse>) => {
       const response = event.data;
@@ -175,11 +202,12 @@ export default function Home() {
       else pending.resolve(response);
     };
     worker.onerror = (event) => {
-      const failure = new Error(event.message || "The local processing worker stopped unexpectedly.");
-      for (const pending of pendingRef.current.values()) pending.reject(failure);
-      pendingRef.current.clear();
-      setError(failure.message);
-      setProcessing(false);
+      event.preventDefault();
+      const message = event.error instanceof Error ? event.error.message : event.message;
+      failWorker(new Error(message || "The local processing worker stopped unexpectedly."));
+    };
+    worker.onmessageerror = () => {
+      failWorker(new Error("Could not read a message from the local processing worker."));
     };
     return () => {
       worker.terminate();
@@ -196,8 +224,14 @@ export default function Home() {
     if (!worker) return Promise.reject(new Error("The local processing worker is not ready yet."));
     const requestId = ++requestIdRef.current;
     return new Promise((resolve, reject) => {
-      pendingRef.current.set(requestId, { resolve, reject });
-      worker.postMessage({ ...job, requestId });
+      const pendingRequests = pendingRef.current;
+      pendingRequests.set(requestId, { resolve, reject });
+      try {
+        worker.postMessage({ ...job, requestId });
+      } catch (reason) {
+        pendingRequests.delete(requestId);
+        reject(reason instanceof Error ? reason : new Error("Could not send work to the local processing worker."));
+      }
     });
   }, []);
 
@@ -230,10 +264,9 @@ export default function Home() {
 
   const refreshOfflineRows = useCallback(async (selectedFormat: Exclude<DatasetFormat, "pretraining">) => {
     const response = await runWorker({ type: "offline-rows", format: selectedFormat });
-    if (response.type === "rows") {
-      setRows(response.rows);
-      setPage(0);
-    }
+    if (response.type !== "rows") throw new Error("The processing worker returned no generated rows.");
+    setRows(response.rows);
+    setPage(0);
   }, [runWorker]);
 
   const submitPipelineJob = useCallback(async (job: PipelineJob) => {
@@ -242,7 +275,7 @@ export default function Home() {
     setProgress("Preparing local processing…");
     try {
       const response = await runWorker(job);
-      if (response.type !== "result") return;
+    if (response.type !== "result") throw new Error("The processing worker returned an unexpected response.");
       applyPipelineResult(response.result);
       if (response.result.errors.length) setError(response.result.errors.join("\n"));
       if (format !== "pretraining" && synthesisMode === "offline") {
@@ -274,24 +307,103 @@ export default function Home() {
     const selected = Array.from(files);
     const supported = selected.filter((file) => /\.(pdf|epub|md|txt|docx)$/i.test(file.name));
     const hasUnsupportedFiles = supported.length !== selected.length;
+    setError(hasUnsupportedFiles
+      ? "Unsupported file type. Choose PDF, EPUB, Markdown, text, or Word (.docx) files."
+      : "");
     if (!supported.length) {
-      if (hasUnsupportedFiles) setError("Unsupported file type. Choose PDF, EPUB, Markdown, text, or Word (.docx) files.");
       if (inputRef.current) inputRef.current.value = "";
       return;
     }
-    await submitPipelineJob({
-      type: "process-files",
-      files: supported,
-      cleaning,
-      chunking,
-    });
-    if (hasUnsupportedFiles) {
-      setError((current) => [
-        current,
-        "Some files were skipped. Choose PDF, EPUB, Markdown, text, or Word (.docx) files.",
-      ].filter(Boolean).join("\n"));
+
+    const pending = supported.map((file) => ({
+      id: makeId(),
+      name: file.name,
+      progress: `Queued · ${file.name}`,
+    }));
+    setPendingFiles(pending);
+    setProcessing(true);
+    setProgress(`Starting extraction · ${supported[0].name}`);
+    const failures: string[] = [];
+
+    try {
+      for (let index = 0; index < supported.length; index += 1) {
+        const file = supported[index];
+        const pendingFile = pending[index];
+        const updateProgress = (message: string) => {
+          setProgress(message);
+          setPendingFiles((current) => current.map((item) =>
+            item.id === pendingFile.id ? { ...item, progress: message } : item,
+          ));
+        };
+        try {
+          let response: PipelineReply;
+          if (file.name.toLocaleLowerCase().endsWith(".pdf")) {
+            updateProgress(`Extracting ${file.name} · opening PDF…`);
+            const extracted = await extractPdf(file, (page, total) => {
+              updateProgress(`Extracting page ${page} / ${total} · ${file.name}`);
+            });
+            response = await runWorker({
+              type: "add-extracted",
+              id: pendingFile.id,
+              name: file.name,
+              kind: "pdf",
+              pages: extracted.pages,
+              pageCount: extracted.pageCount,
+              cleaning,
+              chunking,
+            });
+          } else if (file.name.toLocaleLowerCase().endsWith(".epub")) {
+            updateProgress(`Extracting ${file.name} · opening EPUB…`);
+            const extracted = await extractEpub(file, (chapter, total) => {
+              updateProgress(`Extracting chapter ${chapter} / ${total} · ${file.name}`);
+            });
+            response = await runWorker({
+              type: "add-extracted",
+              id: pendingFile.id,
+              name: file.name,
+              kind: "epub",
+              pages: extracted.chapters,
+              pageCount: extracted.chapters.length,
+              cleaning,
+              chunking,
+            });
+          } else {
+            updateProgress(`Extracting ${file.name}`);
+            response = await runWorker({
+              type: "process-files",
+              files: [file],
+              cleaning,
+              chunking,
+            });
+          }
+          if (response.type !== "result") {
+            throw new Error("The processing worker returned an unexpected response.");
+          }
+          applyPipelineResult(response.result);
+          failures.push(...response.result.errors);
+        } catch (reason) {
+          failures.push(`${file.name}: ${reason instanceof Error ? reason.message : "Extraction failed."}`);
+          if (!workerRef.current && index + 1 < supported.length) {
+            failures.push("Remaining files were not processed because the local processing worker stopped.");
+            break;
+          }
+        } finally {
+          setPendingFiles((current) => current.filter((item) => item.id !== pendingFile.id));
+        }
+      }
+      if (format !== "pretraining" && synthesisMode === "offline") {
+        await refreshOfflineRows(format);
+      }
+      if (failures.length) setError(failures.join("\n"));
+    } catch (reason) {
+      failures.push(reason instanceof Error ? reason.message : "Could not finish processing the selected files.");
+      setError(failures.join("\n"));
+    } finally {
+      setPendingFiles([]);
+      setProcessing(false);
+      setProgress("");
+      if (inputRef.current) inputRef.current.value = "";
     }
-    if (inputRef.current) inputRef.current.value = "";
   };
 
   const addPastedNotes = () => {
@@ -490,7 +602,7 @@ export default function Home() {
   };
 
   const formatLabel = format === "pretraining" ? "Pretraining" : format === "alpaca" ? "Alpaca" : "ShareGPT";
-  const empty = sources.length === 0;
+  const empty = sources.length === 0 && pendingFiles.length === 0;
 
   return (
     <main className="app-shell">
@@ -522,6 +634,7 @@ export default function Home() {
 
       {empty ? (
         <section className="empty-state">
+          {error && <div className="error-message" role="alert">{error}<button onClick={() => setError("")} aria-label="Dismiss error">×</button></div>}
           <div
             className={`dropzone${dragging ? " is-dragging" : ""}`}
             onDragOver={(event) => { event.preventDefault(); setDragging(true); }}
@@ -569,7 +682,6 @@ export default function Home() {
             </div>
           )}
           {processing && <p className="progress-message" role="status">{progress}</p>}
-          {error && <div className="error-message" role="alert">{error}<button onClick={() => setError("")} aria-label="Dismiss error">×</button></div>}
         </section>
       ) : (
         <div className="workspace">
@@ -577,6 +689,14 @@ export default function Home() {
             <section className="sidebar-section">
               <div className="section-heading"><h2>Sources</h2><span>{sources.length}</span></div>
               <ul className="source-list">
+                {pendingFiles.map((file) => (
+                  <li className="source-item pending-source" key={file.id}>
+                    <div className="source-info">
+                      <strong title={file.name}>{file.name}</strong>
+                      <small role="status">{file.progress}</small>
+                    </div>
+                  </li>
+                ))}
                 {sources.map((source) => (
                   <li className="source-item" key={source.id}>
                     <div className="source-info">

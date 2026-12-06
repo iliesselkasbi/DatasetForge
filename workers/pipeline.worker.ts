@@ -1,9 +1,7 @@
 import { createChunks } from "@/lib/chunking/chunker";
 import { cleanText } from "@/lib/cleaning/cleaner";
 import { removeDuplicateChunks } from "@/lib/cleaning/dedup";
-import { extractEpub } from "@/lib/parsers/epub";
 import { extractNotes } from "@/lib/parsers/notes";
-import { extractPdf } from "@/lib/parsers/pdf";
 import { makeOfflineRows } from "@/lib/synthesizers/heuristic";
 import type {
   CleaningConfig,
@@ -31,37 +29,11 @@ async function readFile(file: File, requestId: number): Promise<RawSource> {
   const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const name = file.name;
   const lowerName = name.toLocaleLowerCase();
-  let pages: string[];
-  let kind: SourceFile["kind"];
-  let pageCount: number | undefined;
-
-  if (lowerName.endsWith(".pdf")) {
-    kind = "pdf";
-    const extracted = await extractPdf(file, (page, total) => {
-      post({
-        requestId,
-        type: "progress",
-        message: `Parsing ${name} · page ${page} / ${total}`,
-      });
-    });
-    pages = extracted.pages;
-    pageCount = extracted.pageCount;
-  } else if (lowerName.endsWith(".epub")) {
-    kind = "epub";
-    const extracted = await extractEpub(file, (chapter, total) => {
-      post({
-        requestId,
-        type: "progress",
-        message: `Parsing ${name} · chapter ${chapter} / ${total}`,
-      });
-    });
-    pages = extracted.chapters;
-    pageCount = extracted.chapters.length;
-  } else {
-    kind = "notes";
-    post({ requestId, type: "progress", message: `Reading ${name}` });
-    pages = [await extractNotes(file)];
+  if (lowerName.endsWith(".pdf") || lowerName.endsWith(".epub")) {
+    throw new Error("PDF and EPUB extraction must run on the main thread.");
   }
+  post({ requestId, type: "progress", message: `Reading ${name}` });
+  const pages = [await extractNotes(file)];
   if (!pages.some((page) => page.trim())) {
     throw new Error("This file did not contain extractable text.");
   }
@@ -69,8 +41,7 @@ async function readFile(file: File, requestId: number): Promise<RawSource> {
   return {
     id,
     name,
-    kind,
-    pageCount,
+    kind: "notes",
     characterCount: pages.reduce((total, page) => total + page.length, 0),
     chunkCount: 0,
     pages,
@@ -131,6 +102,19 @@ async function handle(request: PipelineRequest): Promise<void> {
         errors.push(`${file.name}: ${error instanceof Error ? error.message : "Could not read this file."}`);
       }
     }
+  } else if (request.type === "add-extracted") {
+    if (!request.pages.some((page) => page.trim())) {
+      throw new Error(`${request.name} did not contain extractable text.`);
+    }
+    sources.push({
+      id: request.id,
+      name: request.name,
+      kind: request.kind,
+      pageCount: request.pageCount,
+      characterCount: request.pages.reduce((total, page) => total + page.length, 0),
+      chunkCount: 0,
+      pages: request.pages,
+    });
   } else if (request.type === "add-text") {
     sources.push({
       id: request.id,

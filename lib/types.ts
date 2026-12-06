@@ -48,6 +48,17 @@ export type PipelineRequest =
     }
   | {
       requestId: number;
+      type: "add-extracted";
+      id: string;
+      name: string;
+      kind: "pdf" | "epub";
+      pages: string[];
+      pageCount: number;
+      cleaning: CleaningConfig;
+      chunking: ChunkConfig;
+    }
+  | {
+      requestId: number;
       type: "add-text";
       id: string;
       name: string;

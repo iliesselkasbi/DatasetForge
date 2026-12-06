@@ -56,9 +56,7 @@ export async function extractPdf(
         page.cleanup();
       }
 
-      if (pageNumber % 25 === 0 || pageNumber === pageCount) {
-        onProgress(pageNumber, pageCount);
-      }
+      onProgress(pageNumber, pageCount);
     }
   } finally {
     await loadingTask.destroy();
