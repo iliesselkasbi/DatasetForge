@@ -499,6 +499,7 @@ export default function Home() {
     const controller = new AbortController();
     abortRef.current = controller;
     const generated: DatasetRow[] = [];
+    let failedChunks = 0;
     const batchCount = Math.ceil(chunks.length / 3);
     try {
       for (let offset = 0, batch = 0; offset < chunks.length; offset += 3, batch += 1) {
@@ -538,6 +539,7 @@ export default function Home() {
         const batchRows = result.rows.filter((row): row is DatasetRow =>
           Boolean(row && typeof row === "object" && "id" in row && "source" in row),
         );
+        if ("failed" in result && typeof result.failed === "number") failedChunks += result.failed;
         generated.push(...batchRows.map((row) => ({
           ...row,
           tokenCount: countTokens(row.text ?? `${row.instruction ?? ""} ${row.output ?? ""}`),
@@ -545,6 +547,7 @@ export default function Home() {
         setRows([...generated]);
         setSynthesisProgress(Math.round(((batch + 1) / batchCount) * 100));
       }
+      if (failedChunks) setError(`${failedChunks} chunk(s) could not be synthesized. The other rows were kept.`);
     } catch (reason) {
       if (!(reason instanceof DOMException && reason.name === "AbortError")) {
         setError(reason instanceof Error ? reason.message : "Synthesis failed.");

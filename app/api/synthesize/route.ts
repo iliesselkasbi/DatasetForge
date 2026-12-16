@@ -5,6 +5,7 @@ import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { generateObject } from "ai";
 import { z } from "zod";
+import { CustomEndpointDisabledError, summarize } from "@/lib/synthesizers/results";
 
 export const maxDuration = 300;
 
@@ -13,7 +14,7 @@ const requestSchema = z.object({
   chunks: z.array(z.object({
     id: z.string().min(1).max(200),
     sourceName: z.string().min(1).max(500),
-    text: z.string().min(1),
+    text: z.string().min(1).max(100_000),
   })).min(1).max(3),
 });
 const providerSchema = z.enum(["google", "groq", "openrouter", "openai", "anthropic", "custom"]);
@@ -39,6 +40,10 @@ function getModel(providerName: string, modelId: string, apiKey: string, baseUrl
     case "anthropic":
       return createAnthropic({ apiKey })(modelId);
     case "custom":
+      // A server-side fetch to a user-supplied URL allows SSRF, so this is opt-in for self-hosting.
+      if (process.env.ALLOW_CUSTOM_BASE_URL !== "true") {
+        throw new CustomEndpointDisabledError();
+      }
       if (!baseUrl || baseUrl.length > 2048 || !URL.canParse(baseUrl)) {
         throw new Error("A valid custom provider base URL is required.");
       }
@@ -86,7 +91,7 @@ export async function POST(request: Request) {
 
   try {
     const model = getModel(providerName, modelId, apiKey, baseUrl);
-    const results = await Promise.all(parsed.data.chunks.map(async (chunk) => {
+    const settled = await Promise.allSettled(parsed.data.chunks.map(async (chunk) => {
       const { object } = await generateObject({
         model,
         schema: resultSchema,
@@ -122,8 +127,22 @@ export async function POST(request: Request) {
       });
     }));
 
-    return Response.json({ rows: results.flat() });
-  } catch {
+    const { values, failed, status } = summarize(settled);
+    if (!values.length) {
+      return Response.json(
+        {
+          error: status === 429
+            ? "The provider rate limit was reached. Wait a moment and try again."
+            : "Synthesis failed. Check your provider, model, and API key, then try again.",
+        },
+        { status },
+      );
+    }
+    return Response.json({ rows: values.flat(), failed });
+  } catch (error) {
+    if (error instanceof CustomEndpointDisabledError) {
+      return Response.json({ error: error.message }, { status: 403 });
+    }
     return Response.json(
       { error: "Synthesis failed. Check your provider, model, and API key, then try again." },
       { status: 502 },
