@@ -96,8 +96,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .dataset-table tbody tr:last-child td { border-bottom: 0; }
 .dataset-table tbody tr:hover { background: #fdfdfd; }
 .dataset-table th:nth-child(1), .dataset-table td:nth-child(1) { width: 52px; }
-.dataset-table th:nth-child(2), .dataset-table td:nth-child(2) { width: 190px; }
-.dataset-table th:nth-child(3), .dataset-table td:nth-child(3) { width: 82px; }
+.dataset-table th:nth-child(2), .dataset-table td:nth-child(2) { width: 150px; }
+.dataset-table th:nth-child(3), .dataset-table td:nth-child(3) { width: 92px; }
+.dataset-table th:nth-child(4), .dataset-table td:nth-child(4) { width: 82px; }
 .dataset-table th:last-child, .dataset-table td:last-child { width: 42px; padding-left: 4px; padding-right: 8px; }
 .row-number, .table-tokens { color: var(--muted) !important; font-family: var(--font-mono), monospace; font-size: 10px !important; }
 .table-source { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -150,3 +151,16 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   .dataset-table { min-width: 640px; }
   .table-scroll { max-height: calc(100vh - 260px); }
 }
+
+.sample-trigger { margin-top: 15px; }
+.quality-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; margin: 0; }
+.quality-grid dt { color: var(--muted); font-size: 10px; line-height: 1.4; }
+.quality-grid dd { margin: 2px 0 0; color: #27272a; font-family: var(--font-mono), monospace; font-size: 12px; }
+.quality-source { margin-top: 9px; color: #52525b; font-size: 11px; }
+.quality-source summary { overflow: hidden; cursor: pointer; text-overflow: ellipsis; white-space: nowrap; }
+.quality-source p { margin: 6px 0 0; color: var(--muted); font-size: 10px; line-height: 1.55; }
+.source-preview { margin-top: 6px; color: #52525b; font-size: 11px; }
+.source-preview summary { cursor: pointer; color: var(--accent); font-size: 10px; }
+.source-preview strong { display: block; margin-top: 8px; font-size: 10px; }
+.source-preview pre { max-height: 180px; overflow: auto; margin: 4px 0 0; padding: 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--soft); font-family: var(--font-mono), monospace; font-size: 10px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+.table-origin { color: var(--muted) !important; font-family: var(--font-mono), monospace; font-size: 10px !important; white-space: nowrap; }

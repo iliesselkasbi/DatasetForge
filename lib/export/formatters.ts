@@ -1,19 +1,36 @@
 import type { DatasetFormat, DatasetRow } from "@/lib/types";
 
+function metadataFor(row: DatasetRow): Record<string, unknown> {
+  if (!row.provenance) return {};
+  const { sourceName, pageStart, pageEnd, extractionMethods, ocrConfidence } = row.provenance;
+  return {
+    metadata: {
+      source: sourceName,
+      ...(pageStart !== undefined ? { page_start: pageStart, page_end: pageEnd } : {}),
+      extraction: extractionMethods,
+      ...(ocrConfidence !== undefined ? { ocr_confidence: ocrConfidence } : {}),
+    },
+  };
+}
+
 function rowForExport(row: DatasetRow, format: DatasetFormat): Record<string, unknown> {
-  if (format === "pretraining") return { text: row.text ?? "" };
+  // Core format shapes stay intact; provenance rides along as `metadata`
+  // (JSON/JSONL). CSV keeps its original columns.
+  if (format === "pretraining") return { text: row.text ?? "", ...metadataFor(row) };
   if (format === "sharegpt") {
     return {
       conversations: row.conversations ?? [
         { from: "human", value: row.instruction ?? "" },
         { from: "gpt", value: row.output ?? "" },
       ],
+      ...metadataFor(row),
     };
   }
   return {
     instruction: row.instruction ?? "",
     input: row.input ?? "",
     output: row.output ?? "",
+    ...metadataFor(row),
   };
 }
 

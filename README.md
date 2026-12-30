@@ -15,7 +15,7 @@ Custom OpenAI-compatible endpoints can be configured in the studio. A local Olla
 
 ### Deploy to Vercel
 
-Import the repository into Vercel and deploy with the default Next.js settings. No database or environment secrets are required. The `postinstall` script copies the PDF.js worker into `public/` during dependency installation. Users provide their own provider keys if they choose AI synthesis; offline processing requires no key.
+Import the repository into Vercel and deploy with the default Next.js settings. No database or environment secrets are required. Users provide their own provider keys if they choose AI synthesis; offline processing requires no key.
 
 ### Build checks
 
@@ -33,3 +33,7 @@ npm test
 ```
 
 Custom model endpoints are disabled by default to prevent server-side request forgery. When self-hosting for your own use, set `ALLOW_CUSTOM_BASE_URL=true`.
+
+Scanned or image-only PDF pages (no extractable text) fall back to local OCR with Tesseract.js, loaded lazily on first use; the document itself is never uploaded, though the first OCR run downloads the OCR engine and English language data. OCR handles printed text, not handwriting.
+
+Every run produces a **quality report** (pages extracted/OCR'd, characters in vs. after cleaning, header/footer lines removed, PII redactions, chunks produced, duplicates removed, and chunks dropped below the minimum size) with a per-source breakdown, plus a raw-vs-cleaned text preview per source. Each chunk carries **provenance** — source file, exact page span, extraction method (text or OCR), and OCR confidence — shown in the dataset table and exported as `metadata` in JSON/JSONL. No file handy? **Try the sample document** on the home screen runs a bundled sample through the real pipeline.

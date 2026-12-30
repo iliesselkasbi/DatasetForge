@@ -1,5 +1,11 @@
 import { encodingForModel } from "js-tiktoken";
-import type { ChunkConfig, SourceFile, TextChunk } from "@/lib/types";
+import type {
+  ChunkConfig,
+  ChunkProvenance,
+  ExtractionMethod,
+  SourceFile,
+  TextChunk,
+} from "@/lib/types";
 
 const tokenizer = encodingForModel("gpt-4o");
 
@@ -67,57 +73,135 @@ function splitIntoBlocks(text: string): string[] {
   return blocks.filter(Boolean);
 }
 
-export function createChunks(
-  sources: Array<Pick<SourceFile, "id" | "name"> & { cleanedText: string }>,
+/** One cleaned page/chapter with its extraction provenance. */
+export interface ChunkSourcePage {
+  page: number;
+  text: string;
+  method: ExtractionMethod;
+  ocrConfidence?: number;
+}
+
+export interface ChunkSource extends Pick<SourceFile, "id" | "name"> {
+  /** Cleaned text for the whole source (used when pages are not supplied). */
+  cleanedText: string;
+  /**
+   * Cleaned pages, when available. Blocks are tagged with the page they came
+   * from, so chunk page spans are exact rather than estimated after joining.
+   */
+  pages?: ChunkSourcePage[];
+}
+
+interface Block {
+  text: string;
+  pageStart?: number;
+  pageEnd?: number;
+  methods: ExtractionMethod[];
+  ocrConfidences: number[];
+}
+
+export interface ChunkingResult {
+  chunks: TextChunk[];
+  /** Per-source dropped tail fragments below minTokens. */
+  droppedBySource: Map<string, { chunks: number; tokens: number }>;
+}
+
+function provenanceFor(
+  source: ChunkSource,
+  blocks: Block[],
+): ChunkProvenance {
+  const starts = blocks.map((b) => b.pageStart).filter((p): p is number => p !== undefined);
+  const ends = blocks.map((b) => b.pageEnd).filter((p): p is number => p !== undefined);
+  const methods = [...new Set(blocks.flatMap((b) => b.methods))];
+  const confidences = blocks.flatMap((b) => b.ocrConfidences);
+  return {
+    sourceId: source.id,
+    sourceName: source.name,
+    ...(starts.length ? { pageStart: Math.min(...starts), pageEnd: Math.max(...ends) } : {}),
+    extractionMethods: methods.length ? methods : ["text"],
+    ...(confidences.length ? { ocrConfidence: Math.min(...confidences) } : {}),
+  };
+}
+
+export function createChunksWithStats(
+  sources: ChunkSource[],
   config: ChunkConfig,
-): TextChunk[] {
+): ChunkingResult {
   const output: TextChunk[] = [];
+  const droppedBySource = new Map<string, { chunks: number; tokens: number }>();
 
   for (const source of sources) {
-    const blocks = splitIntoBlocks(source.cleanedText);
+    const pageTexts: Array<{ page?: number; text: string; method: ExtractionMethod; ocrConfidence?: number }> =
+      source.pages?.length
+        ? source.pages
+        : [{ text: source.cleanedText, method: "text" as const }];
+    const blocks: Block[] = pageTexts.flatMap((page) =>
+      splitIntoBlocks(page.text).map((text) => ({
+        text,
+        pageStart: page.page,
+        pageEnd: page.page,
+        methods: [page.method],
+        ocrConfidences:
+          page.method === "ocr" && page.ocrConfidence !== undefined
+            ? [page.ocrConfidence]
+            : [],
+      })),
+    );
     const expanded = blocks.flatMap((block) =>
-      countTokens(block) > config.targetTokens
-        ? splitOversized(block, config.targetTokens)
+      countTokens(block.text) > config.targetTokens
+        ? splitOversized(block.text, config.targetTokens).map((text) => ({ ...block, text }))
         : [block],
     );
-    let current: string[] = [];
+    let current: Block[] = [];
+    const chunksBeforeSource = output.length;
 
-    const flush = () => {
+    const flush = (allowBelowMin = false) => {
       if (!current.length) return;
-      const text = current.join("\n\n").trim();
+      const text = current.map((b) => b.text).join("\n\n").trim();
       const tokenCount = countTokens(text);
-      if (tokenCount >= config.minTokens) {
+      if (text && (allowBelowMin || tokenCount >= config.minTokens)) {
         output.push({
           id: `${source.id}-${output.length}`,
           sourceId: source.id,
           sourceName: source.name,
           text,
           tokenCount,
+          provenance: provenanceFor(source, current),
         });
+      } else if (text) {
+        const dropped = droppedBySource.get(source.id) ?? { chunks: 0, tokens: 0 };
+        dropped.chunks += 1;
+        dropped.tokens += tokenCount;
+        droppedBySource.set(source.id, dropped);
       }
       current = [];
     };
 
     for (const block of expanded) {
-      const combined = [...current, block].join("\n\n");
+      const combined = [...current, block].map((b) => b.text).join("\n\n");
       if (current.length && countTokens(combined) > config.targetTokens) {
-        const previous = current.join("\n\n");
+        const previous = current;
         flush();
         if (config.overlapTokens > 0) {
-          const paragraphs = previous.split(/\n\n/);
-          const overlap: string[] = [];
-          for (let i = paragraphs.length - 1; i >= 0; i -= 1) {
-            const candidate = [paragraphs[i], ...overlap].join("\n\n");
-            if (countTokens(candidate) > config.overlapTokens) break;
-            overlap.unshift(paragraphs[i]);
+          const overlap: Block[] = [];
+          for (let i = previous.length - 1; i >= 0; i -= 1) {
+            const candidate = [previous[i], ...overlap];
+            if (countTokens(candidate.map((b) => b.text).join("\n\n")) > config.overlapTokens) break;
+            overlap.unshift(previous[i]);
           }
           current = overlap;
         }
       }
       current.push(block);
     }
-    flush();
+    // A non-empty source must never silently vanish just because the whole
+    // document is smaller than minTokens. Tail fragments of larger sources
+    // (which already produced chunks) still respect minTokens.
+    flush(output.length === chunksBeforeSource);
   }
 
-  return output;
+  return { chunks: output, droppedBySource };
+}
+
+export function createChunks(sources: ChunkSource[], config: ChunkConfig): TextChunk[] {
+  return createChunksWithStats(sources, config).chunks;
 }

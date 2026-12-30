@@ -5,6 +5,7 @@ import { countTokens } from "@/lib/chunking/chunker";
 import { formatDataset } from "@/lib/export/formatters";
 import { extractEpub } from "@/lib/parsers/epub";
 import { extractPdf } from "@/lib/parsers/pdf";
+import { SAMPLE_NAME, SAMPLE_PAGES, SAMPLE_PAGE_PROVENANCE } from "@/lib/sample";
 import type {
   CleaningConfig,
   ChunkConfig,
@@ -14,6 +15,7 @@ import type {
   PipelineResponse,
   PipelineResult,
   ProviderName,
+  QualityReport,
   SourceFile,
   TextChunk,
 } from "@/lib/types";
@@ -106,7 +108,22 @@ function rowsFromChunks(chunks: TextChunk[]): DatasetRow[] {
     source: chunk.sourceName,
     text: chunk.text,
     tokenCount: chunk.tokenCount,
+    provenance: chunk.provenance,
   }));
+}
+
+function provenanceLabel(row: DatasetRow): string {
+  const provenance = row.provenance;
+  if (!provenance) return row.source;
+  const pages = provenance.pageStart !== undefined
+    ? provenance.pageStart === provenance.pageEnd
+      ? `p.${provenance.pageStart}`
+      : `pp.${provenance.pageStart}-${provenance.pageEnd}`
+    : "";
+  const method = provenance.extractionMethods.includes("ocr")
+    ? `OCR${provenance.ocrConfidence !== undefined ? ` ${provenance.ocrConfidence}%` : ""}`
+    : "text";
+  return [pages, method].filter(Boolean).join(" · ");
 }
 
 function responseError(response: Response, body: unknown): string {
@@ -120,6 +137,7 @@ export default function Home() {
   const [sources, setSources] = useState<SourceFile[]>([]);
   const [chunks, setChunks] = useState<TextChunk[]>([]);
   const [duplicatesRemoved, setDuplicatesRemoved] = useState(0);
+  const [quality, setQuality] = useState<QualityReport | null>(null);
   const [cleaning, setCleaning] = useState(initialCleaning);
   const [chunking, setChunking] = useState(initialChunking);
   const [format, setFormat] = useState<DatasetFormat>("pretraining");
@@ -254,6 +272,7 @@ export default function Home() {
     setSources(result.sources);
     setChunks(result.chunks);
     setDuplicatesRemoved(result.duplicatesRemoved);
+    setQuality(result.quality);
     setPage(0);
     if (format === "pretraining") {
       setRows(rowsFromChunks(result.chunks));
@@ -339,9 +358,7 @@ export default function Home() {
           let response: PipelineReply;
           if (file.name.toLocaleLowerCase().endsWith(".pdf")) {
             updateProgress(`Extracting ${file.name} · opening PDF…`);
-            const extracted = await extractPdf(file, (page, total) => {
-              updateProgress(`Extracting page ${page} / ${total} · ${file.name}`);
-            });
+            const extracted = await extractPdf(file, updateProgress);
             response = await runWorker({
               type: "add-extracted",
               id: pendingFile.id,
@@ -349,6 +366,7 @@ export default function Home() {
               kind: "pdf",
               pages: extracted.pages,
               pageCount: extracted.pageCount,
+              pageProvenance: extracted.pageProvenance,
               cleaning,
               chunking,
             });
@@ -416,6 +434,21 @@ export default function Home() {
       id: makeId(),
       name: `Pasted notes ${sources.length + 1}`,
       text,
+      cleaning,
+      chunking,
+    });
+  };
+
+  const addSample = () => {
+    if (processing || synthesizing || sources.some((source) => source.name === SAMPLE_NAME)) return;
+    void submitPipelineJob({
+      type: "add-extracted",
+      id: makeId(),
+      name: SAMPLE_NAME,
+      kind: "pdf",
+      pages: SAMPLE_PAGES,
+      pageCount: SAMPLE_PAGES.length,
+      pageProvenance: SAMPLE_PAGE_PROVENANCE,
       cleaning,
       chunking,
     });
@@ -543,6 +576,7 @@ export default function Home() {
         generated.push(...batchRows.map((row) => ({
           ...row,
           tokenCount: countTokens(row.text ?? `${row.instruction ?? ""} ${row.output ?? ""}`),
+          provenance: chunks.find((chunk) => row.id === chunk.id || row.id.startsWith(`${chunk.id}-`))?.provenance,
         })));
         setRows([...generated]);
         setSynthesisProgress(Math.round(((batch + 1) / batchCount) * 100));
@@ -667,6 +701,9 @@ export default function Home() {
             <small>PDF · EPUB · Markdown · TXT · DOCX</small>
             <small>Runs locally in your browser · No file size limit</small>
           </div>
+          <button className="button button-primary sample-trigger" disabled={processing} onClick={addSample}>
+            Try the sample document
+          </button>
           <button className="text-link paste-trigger" onClick={() => setPasteOpen((open) => !open)}>
             {pasteOpen ? "Close paste box" : "Paste text instead"}
           </button>
@@ -706,8 +743,19 @@ export default function Home() {
                       <strong title={source.name}>{source.name}</strong>
                       <small>
                         {source.pageCount ? `${source.pageCount.toLocaleString()} ${source.kind === "epub" ? "chapters" : "pages"} · ` : ""}
+                        {source.ocrPageCount ? `${source.ocrPageCount} OCR · ` : ""}
                         {source.chunkCount.toLocaleString()} chunks
                       </small>
+                      {source.preview && (
+                        <details className="source-preview">
+                          <summary>Preview extracted text</summary>
+                          <strong>Raw</strong>
+                          <pre>{source.preview.raw || "(empty)"}</pre>
+                          <strong>Cleaned</strong>
+                          <pre>{source.preview.cleaned || "(empty after cleaning)"}</pre>
+                          {source.preview.truncated && <small>Preview truncated.</small>}
+                        </details>
+                      )}
                     </div>
                     <button
                       className="remove-button"
@@ -730,6 +778,31 @@ export default function Home() {
                 onChange={(event) => event.target.files && void addFiles(event.target.files)}
               />
             </section>
+
+            {quality && (
+              <section className="sidebar-section quality-report" aria-label="Quality report">
+                <div className="section-heading"><h2>Quality report</h2></div>
+                <dl className="quality-grid">
+                  <div><dt>Pages extracted</dt><dd>{quality.totals.pagesExtracted.toLocaleString()}</dd></div>
+                  <div><dt>Pages OCR&apos;d</dt><dd>{quality.totals.ocrPages.toLocaleString()}</dd></div>
+                  <div><dt>Characters in</dt><dd>{quality.totals.charactersIn.toLocaleString()}</dd></div>
+                  <div><dt>After cleaning</dt><dd>{quality.totals.charactersCleaned.toLocaleString()}</dd></div>
+                  <div><dt>Header/footer lines removed</dt><dd>{quality.totals.headerFooterLinesRemoved.toLocaleString()}</dd></div>
+                  <div><dt>PII redactions</dt><dd>{quality.totals.piiRedactions.toLocaleString()}</dd></div>
+                  <div><dt>Chunks produced</dt><dd>{quality.totals.chunksProduced.toLocaleString()}</dd></div>
+                  <div><dt>Duplicates removed</dt><dd>{quality.totals.duplicatesRemoved.toLocaleString()}</dd></div>
+                  <div><dt>Dropped below min tokens</dt><dd>{quality.totals.chunksDroppedBelowMin.toLocaleString()} ({quality.totals.tokensDroppedBelowMin.toLocaleString()} tok)</dd></div>
+                </dl>
+                {quality.sources.map((source) => (
+                  <details className="quality-source" key={source.sourceId}>
+                    <summary>{source.sourceName}</summary>
+                    <p>
+                      {source.pagesExtracted} pages ({source.ocrPages} OCR) · {source.charactersIn.toLocaleString()} → {source.charactersCleaned.toLocaleString()} chars · {source.chunksProduced} chunks · {source.duplicatesRemoved} dupes · {source.chunksDroppedBelowMin} dropped · {source.piiRedactions} PII
+                    </p>
+                  </details>
+                ))}
+              </section>
+            )}
 
             <section className="sidebar-section">
               <div className="section-heading"><h2>Output format</h2></div>
@@ -852,7 +925,7 @@ export default function Home() {
 
             <div className="table-scroll">
               <table className="dataset-table">
-                <thead><tr><th>#</th><th>Source</th><th>Tokens</th><th>Content preview</th><th aria-label="Actions" /></tr></thead>
+                <thead><tr><th>#</th><th>Source</th><th>Origin</th><th>Tokens</th><th>Content preview</th><th aria-label="Actions" /></tr></thead>
                 <tbody>
                   {pageRows.map((row, index) => {
                     const content = row.text ?? row.output ?? row.instruction ?? "";
@@ -862,6 +935,7 @@ export default function Home() {
                       <tr key={row.id} className={isExpanded ? "expanded-row" : ""}>
                         <td className="row-number">{rowNumber.toLocaleString()}</td>
                         <td className="table-source" title={row.source}>{row.source}</td>
+                        <td className="table-origin" title={row.provenance ? `${row.source} ${provenanceLabel(row)}` : row.source}>{provenanceLabel(row)}</td>
                         <td className="table-tokens">{row.tokenCount.toLocaleString()}</td>
                         <td className="table-content">
                           {isExpanded ? (
@@ -886,7 +960,7 @@ export default function Home() {
                     );
                   })}
                   {!pageRows.length && (
-                    <tr><td className="table-empty" colSpan={5}>
+                    <tr><td className="table-empty" colSpan={6}>
                       {rows.length ? "No rows match these filters." : processing ? "Processing sources…" : "No dataset rows yet."}
                     </td></tr>
                   )}

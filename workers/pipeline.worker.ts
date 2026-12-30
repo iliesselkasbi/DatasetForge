@@ -1,10 +1,13 @@
-import { createChunks } from "@/lib/chunking/chunker";
-import { cleanText } from "@/lib/cleaning/cleaner";
+import { createChunksWithStats } from "@/lib/chunking/chunker";
+import { cleanTextWithStats } from "@/lib/cleaning/cleaner";
+import { buildQualityReport } from "@/lib/quality/report";
 import { removeDuplicateChunks } from "@/lib/cleaning/dedup";
 import { extractNotes } from "@/lib/parsers/notes";
 import { makeOfflineRows } from "@/lib/synthesizers/heuristic";
 import type {
   CleaningConfig,
+  PageProvenance,
+  SourceQuality,
   ChunkConfig,
   PipelineRequest,
   PipelineResponse,
@@ -15,6 +18,17 @@ import type {
 
 interface RawSource extends SourceFile {
   pages: string[];
+  pageProvenance?: PageProvenance[];
+}
+
+const PREVIEW_LIMIT = 4000;
+
+function preview(raw: string, cleaned: string) {
+  return {
+    raw: raw.slice(0, PREVIEW_LIMIT),
+    cleaned: cleaned.slice(0, PREVIEW_LIMIT),
+    truncated: raw.length > PREVIEW_LIMIT || cleaned.length > PREVIEW_LIMIT,
+  };
 }
 
 const sources: RawSource[] = [];
@@ -53,33 +67,98 @@ function rebuild(
   chunking: ChunkConfig,
   errors: string[] = [],
 ): PipelineResult {
-  const cleanedSources = sources.map((source) => ({
-    id: source.id,
-    name: source.name,
-    cleanedText: cleanText(source.pages.join("\n\n"), cleaning, source.pages),
-  }));
-  const allChunks = createChunks(cleanedSources, chunking);
+  // Clean per page so blocks keep exact page provenance. Repeated
+  // header/footer detection still sees all raw pages of the source.
+  const prepared = sources.map((source) => {
+    let piiRedactions = 0;
+    let headerFooterLinesRemoved = 0;
+    const pages = source.pages.map((rawPage, index) => {
+      const result = cleanTextWithStats(rawPage, cleaning, source.pages);
+      piiRedactions += result.piiRedactions;
+      headerFooterLinesRemoved += result.headerFooterLinesRemoved;
+      const provenance = source.pageProvenance?.[index];
+      return {
+        page: provenance?.page ?? index + 1,
+        text: result.text,
+        method: provenance?.method ?? ("text" as const),
+        ocrConfidence: provenance?.ocrConfidence,
+      };
+    });
+    const cleanedText = pages.map((page) => page.text).filter(Boolean).join("\n\n");
+    return { source, pages, cleanedText, piiRedactions, headerFooterLinesRemoved };
+  });
+
+  const { chunks: allChunks, droppedBySource } = createChunksWithStats(
+    prepared.map(({ source, pages, cleanedText }) => ({
+      id: source.id,
+      name: source.name,
+      cleanedText,
+      pages,
+    })),
+    chunking,
+  );
   const deduplicated = cleaning.deduplicate
     ? removeDuplicateChunks(allChunks)
     : { chunks: allChunks, removed: 0 };
   currentChunks = deduplicated.chunks;
-  const chunksBySource = new Map<string, number>();
-  for (const chunk of deduplicated.chunks) {
-    chunksBySource.set(chunk.sourceId, (chunksBySource.get(chunk.sourceId) ?? 0) + 1);
+
+  const countBySource = (chunks: TextChunk[]) => {
+    const counts = new Map<string, number>();
+    for (const chunk of chunks) counts.set(chunk.sourceId, (counts.get(chunk.sourceId) ?? 0) + 1);
+    return counts;
+  };
+  const beforeBySource = countBySource(allChunks);
+  const chunksBySource = countBySource(deduplicated.chunks);
+
+  const qualitySources: SourceQuality[] = prepared.map(
+    ({ source, pages, cleanedText, piiRedactions, headerFooterLinesRemoved }) => {
+      const before = beforeBySource.get(source.id) ?? 0;
+      const produced = chunksBySource.get(source.id) ?? 0;
+      const dropped = droppedBySource.get(source.id) ?? { chunks: 0, tokens: 0 };
+      return {
+        sourceId: source.id,
+        sourceName: source.name,
+        kind: source.kind,
+        pagesExtracted: source.pages.length,
+        ocrPages: pages.filter((page) => page.method === "ocr").length,
+        charactersIn: source.pages.reduce((total, page) => total + page.length, 0),
+        charactersCleaned: cleanedText.length,
+        headerFooterLinesRemoved,
+        piiRedactions,
+        chunksBeforeDedup: before,
+        chunksProduced: produced,
+        duplicatesRemoved: before - produced,
+        chunksDroppedBelowMin: dropped.chunks,
+        tokensDroppedBelowMin: dropped.tokens,
+      };
+    },
+  );
+
+  const warnings = [...errors];
+  for (const source of sources) {
+    if ((chunksBySource.get(source.id) ?? 0) === 0) {
+      warnings.push(
+        `${source.name}: produced 0 chunks. Its text may have been removed by cleaning rules, ` +
+          "or it is below the minimum chunk size — try lowering Min tokens or disabling header/footer removal.",
+      );
+    }
   }
 
   return {
-    sources: sources.map((source) => ({
+    sources: prepared.map(({ source, pages, cleanedText }) => ({
       id: source.id,
       name: source.name,
       kind: source.kind,
       pageCount: source.pageCount,
       characterCount: source.characterCount,
       chunkCount: chunksBySource.get(source.id) ?? 0,
+      ocrPageCount: pages.filter((page) => page.method === "ocr").length,
+      preview: preview(source.pages.join("\n\n"), cleanedText),
     })),
     chunks: deduplicated.chunks,
     duplicatesRemoved: deduplicated.removed,
-    errors,
+    quality: buildQualityReport(qualitySources),
+    errors: warnings,
   };
 }
 
@@ -114,6 +193,7 @@ async function handle(request: PipelineRequest): Promise<void> {
       characterCount: request.pages.reduce((total, page) => total + page.length, 0),
       chunkCount: 0,
       pages: request.pages,
+      pageProvenance: request.pageProvenance,
     });
   } else if (request.type === "add-text") {
     sources.push({
