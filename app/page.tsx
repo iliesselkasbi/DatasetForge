@@ -8,6 +8,24 @@ import { extractPdf } from "@/lib/parsers/pdf";
 import { SAMPLE_NAME, SAMPLE_PAGES, SAMPLE_PAGE_PROVENANCE } from "@/lib/sample";
 import { PendingRequests } from "@/lib/worker/pending";
 import { PiiReview } from "@/app/components/PiiReview";
+import { ExportPreview } from "@/app/components/ExportPreview";
+import { splitRows } from "@/lib/export/splits";
+import {
+  buildDatasetCardFile,
+  buildDatasetZip,
+  generateDatasetCard,
+  type DatasetCardInput,
+} from "@/lib/export/card";
+import {
+  clearSession,
+  loadSession,
+  saveSession,
+  type PersistedSession,
+} from "@/lib/storage/db";
+import {
+  Archive, Check, Database, Download, Eye, FileText, Layers, Moon, RotateCcw,
+  ScanText, Search, ShieldCheck, Sparkles, Sun, Trash2, UploadCloud,
+} from "lucide-react";
 import type {
   CleaningConfig,
   ChunkConfig,
@@ -62,7 +80,7 @@ type PipelineJob = PipelineRequest extends infer Request
     ? Omit<Request, "requestId">
     : never
   : never;
-type PipelineReply = Extract<PipelineResponse, { type: "result" | "rows" }>;
+type PipelineReply = Extract<PipelineResponse, { type: "result" | "rows" | "snapshot" }>;
 
 function makeId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -170,6 +188,35 @@ export default function Home() {
   const [error, setError] = useState("");
   const [exportType, setExportType] = useState<"jsonl" | "json" | "csv">("jsonl");
   const [showAiSettings, setShowAiSettings] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [splitEnabled, setSplitEnabled] = useState(false);
+  const [splitPercents, setSplitPercents] = useState({ train: 90, validation: 5, test: 5 });
+  const [splitSeed, setSplitSeed] = useState(42);
+  const [license, setLicense] = useState("");
+  const [cardOpen, setCardOpen] = useState(false);
+  const [pendingSession, setPendingSession] = useState<PersistedSession | null>(null);
+  const [sessionNotice, setSessionNotice] = useState("");
+  const lastSavedSignatureRef = useRef("");
+  const theme = useSyncExternalStore(
+    (onChange) => {
+      window.addEventListener("datasetforge-theme-change", onChange);
+      return () => window.removeEventListener("datasetforge-theme-change", onChange);
+    },
+    () => {
+      const saved = window.localStorage.getItem("datasetforge-theme");
+      return saved === "dark" || saved === "light"
+        ? saved
+        : window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    },
+    () => "light" as const,
+  );
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+  const toggleTheme = () => {
+    window.localStorage.setItem("datasetforge-theme", theme === "dark" ? "light" : "dark");
+    window.dispatchEvent(new Event("datasetforge-theme-change"));
+  };
   const [provider, setProvider] = useState<ProviderName>("google");
   const [model, setModel] = useState(providerChoices[0].model);
   const [baseUrl, setBaseUrl] = useState("");
@@ -301,6 +348,62 @@ export default function Home() {
     return reply;
   }, []);
 
+  // --- Session persistence (IndexedDB, this browser only) ---
+  useEffect(() => {
+    let cancelled = false;
+    loadSession()
+      .then((session) => {
+        if (!cancelled && session && session.rawSources.length) {
+          setPendingSession(session);
+        }
+      })
+      .catch(() => { /* persistence unavailable: start fresh silently */ });
+    return () => { cancelled = true; };
+  }, []);
+
+  const sessionSignature = useMemo(() => JSON.stringify({
+    sources: sources.map((source) => source.id),
+    rows: rows.map((row) => [row.id, row.text?.length ?? 0, row.output?.length ?? 0]),
+    format, exportType, cleaning, chunking, synthesisMode,
+    splitEnabled, splitPercents, splitSeed,
+  }), [sources, rows, format, exportType, cleaning, chunking, synthesisMode,
+    splitEnabled, splitPercents, splitSeed]);
+
+  useEffect(() => {
+    if (!sources.length || processing || synthesizing || pendingSession) return;
+    if (sessionSignature === lastSavedSignatureRef.current) return;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const response = await runWorker({ type: "snapshot" });
+          if (response.type !== "snapshot" || !response.sources.length) return;
+          await saveSession({
+            rawSources: response.sources,
+            rows,
+            format,
+            exportType,
+            cleaning,
+            chunking,
+            synthesisMode,
+            splitConfig: splitEnabled ? {
+              train: splitPercents.train / 100,
+              validation: splitPercents.validation / 100,
+              test: splitPercents.test / 100,
+              seed: splitSeed,
+              threshold: cleaning.dedupThreshold ?? 0.5,
+            } : undefined,
+          });
+          lastSavedSignatureRef.current = sessionSignature;
+        } catch {
+          setSessionNotice("Could not save this session in your browser (storage unavailable or full). Work continues, but a refresh will lose it.");
+        }
+      })();
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [sessionSignature, sources.length, processing, synthesizing, pendingSession,
+    runWorker, rows, format, exportType, cleaning, chunking, synthesisMode,
+    splitEnabled, splitPercents, splitSeed]);
+
   const visibleRows = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
     return rows.filter((row) => {
@@ -316,6 +419,57 @@ export default function Home() {
   const currentPage = Math.min(page, Math.max(totalPages - 1, 0));
   const pageRows = visibleRows.slice(currentPage * rowsPerPage, (currentPage + 1) * rowsPerPage);
   const tokenTotal = chunks.reduce((total, chunk) => total + chunk.tokenCount, 0);
+
+  const splits = useMemo(() => {
+    if (!splitEnabled || !rows.length) return null;
+    try {
+      return splitRows(rows, {
+        seed: splitSeed,
+        ratios: {
+          train: splitPercents.train / 100,
+          validation: splitPercents.validation / 100,
+          test: splitPercents.test / 100,
+        },
+        threshold: cleaning.dedupThreshold ?? 0.5,
+      });
+    } catch {
+      return null;
+    }
+  }, [splitEnabled, rows, splitSeed, splitPercents, cleaning.dedupThreshold]);
+
+  const cardInput = useCallback((): DatasetCardInput => ({
+    prettyName: "DatasetForge dataset",
+    license: license.trim() || undefined,
+    format,
+    sources: sources.map((source) => ({
+      name: source.name,
+      kind: source.kind,
+      pages: source.pageCount,
+      rows: rows.filter((row) => row.source === source.name).length,
+      tokens: rows.filter((row) => row.source === source.name)
+        .reduce((total, row) => total + row.tokenCount, 0),
+    })),
+    rowCount: rows.length,
+    tokenCount: rows.reduce((total, row) => total + row.tokenCount, 0),
+    cleaning,
+    pii: quality ? {
+      found: quality.totals.piiFound,
+      redacted: quality.totals.piiRedactions,
+      rejected: quality.totals.piiRejected,
+    } : undefined,
+    quality: quality ? {
+      meanScore: quality.totals.meanQualityScore,
+      lowQualityChunks: quality.totals.lowQualityChunks,
+      duplicatesRemoved: quality.totals.duplicatesRemoved,
+      scoreHistogram: quality.scoreHistogram,
+    } : undefined,
+    splits: splits ? {
+      seed: splits.seed,
+      ratios: splits.ratios,
+      counts: splits.counts,
+      clusterCount: splits.clusterCount,
+    } : undefined,
+  }), [license, format, sources, rows, cleaning, quality, splits]);
 
   const applyPipelineResult = useCallback((result: PipelineResult) => {
     setSources(result.sources);
@@ -687,6 +841,90 @@ export default function Home() {
     URL.revokeObjectURL(url);
   };
 
+  const downloadBlob = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const downloadSplitZip = async () => {
+    if (!splits) return;
+    try {
+      const blob = await buildDatasetZip({ format, splits, card: cardInput() });
+      downloadBlob(blob, "datasetforge-dataset.zip");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not build the dataset zip.");
+    }
+  };
+
+  const downloadCard = () => {
+    const file = buildDatasetCardFile(cardInput());
+    downloadBlob(new Blob([file.content], { type: file.mimeType }), file.filename);
+  };
+
+  const resumeSession = async () => {
+    const session = pendingSession;
+    if (!session) return;
+    setPendingSession(null);
+    setProcessing(true);
+    setProgress("Restoring saved session…");
+    setError("");
+    try {
+      setCleaning(session.cleaning);
+      setChunking(session.chunking);
+      setFormat(session.format);
+      setExportType(session.exportType);
+      setSynthesisMode(session.synthesisMode);
+      if (session.splitConfig) {
+        setSplitEnabled(true);
+        setSplitSeed(session.splitConfig.seed);
+        setSplitPercents({
+          train: Math.round(session.splitConfig.train * 100),
+          validation: Math.round(session.splitConfig.validation * 100),
+          test: Math.round(session.splitConfig.test * 100),
+        });
+      }
+      const response = await runWorker({
+        type: "restore",
+        sources: session.rawSources,
+        cleaning: session.cleaning,
+        chunking: session.chunking,
+      });
+      if (response.type !== "result") throw new Error("The processing worker returned an unexpected response.");
+      applyPipelineResult(response.result);
+      // Restore exact rows (edits / synthesized rows) over the rebuild.
+      if (session.rows.length) setRows(session.rows);
+      lastSavedSignatureRef.current = "";
+      setSessionNotice("Saved session restored from this browser.");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not restore the saved session.");
+    } finally {
+      setProcessing(false);
+      setProgress("");
+    }
+  };
+
+  const discardSession = async () => {
+    setPendingSession(null);
+    try { await clearSession(); } catch { /* already unavailable */ }
+    setSessionNotice("Saved session cleared. Nothing was stored on a server.");
+  };
+
+  const clearSavedData = async () => {
+    // Prevent the autosave effect from immediately re-saving this state;
+    // the next real change will save again.
+    lastSavedSignatureRef.current = sessionSignature;
+    try {
+      await clearSession();
+      setSessionNotice("Saved data cleared from this browser. Your current workspace stays open; new changes will save again.");
+    } catch {
+      setSessionNotice("Could not clear saved data (browser storage unavailable).");
+    }
+  };
+
   const toggleRow = (row: DatasetRow) => {
     if (expandedRow === row.id) {
       setExpandedRow(null);
@@ -713,10 +951,18 @@ export default function Home() {
   const formatLabel = format === "pretraining" ? "Pretraining" : format === "alpaca" ? "Alpaca" : "ShareGPT";
   const empty = sources.length === 0 && pendingFiles.length === 0;
 
+  const currentStep = empty ? 1 : rows.length ? 3 : 2;
+  const steps = ["Add documents", "Review quality & PII", "Export dataset"];
+
   return (
     <main className="app-shell">
       <header className="topbar">
-        <a className="brand" href="#" aria-label="DatasetForge home">DatasetForge</a>
+        <a className="brand" href="#" aria-label="DatasetForge home">
+          <span className="brand-mark"><Layers size={17} strokeWidth={2.4} /></span>
+          <span>DatasetForge<small>Local-first dataset builder</small></span>
+        </a>
+        <span className="privacy-pill"><ShieldCheck size={14} /> Documents never leave your browser</span>
+        <div className="topbar-spacer" />
         {sources.length > 0 && (
           <div className="status-summary">
             {sources.length} {sources.length === 1 ? "file" : "files"} <span>·</span>
@@ -724,6 +970,14 @@ export default function Home() {
             {tokenTotal.toLocaleString()} tokens
           </div>
         )}
+        <button
+          className="icon-button"
+          onClick={toggleTheme}
+          aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+          title={theme === "dark" ? "Light mode" : "Dark mode"}
+        >
+          {theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}
+        </button>
         <div className="export-control">
           <select
             aria-label="Export format"
@@ -735,14 +989,64 @@ export default function Home() {
             <option value="json">.json</option>
             <option value="csv">.csv</option>
           </select>
+          <button className="button preview-trigger" disabled={!rows.length} onClick={() => setPreviewOpen(true)}>
+            <Eye size={15} /> <span>Preview output</span>
+          </button>
           <button className="button button-primary" disabled={!rows.length} onClick={exportRows}>
-            Export .{exportType}
+            <Download size={15} /> Export .{exportType}
           </button>
         </div>
       </header>
 
+      {pendingSession && (
+        <div className="resume-banner" role="status">
+          <RotateCcw size={17} aria-hidden="true" />
+          <span>
+            <strong>Saved session found.</strong>{" "}
+            {pendingSession.rawSources.length} {pendingSession.rawSources.length === 1 ? "file" : "files"} ·{" "}
+            {pendingSession.rows.length.toLocaleString()} rows · saved{" "}
+            {new Date(pendingSession.savedAt).toLocaleString()} in this browser only.
+          </span>
+          <span className="spacer" />
+          <button className="button button-primary" disabled={processing} onClick={() => void resumeSession()}>
+            Resume previous session
+          </button>
+          <button className="button" disabled={processing} onClick={() => void discardSession()}>
+            Start fresh
+          </button>
+        </div>
+      )}
+      {sessionNotice && !pendingSession && (
+        <div className="resume-banner" role="status">
+          <span>{sessionNotice}</span>
+          <span className="spacer" />
+          <button className="text-link" onClick={() => setSessionNotice("")}>Dismiss</button>
+        </div>
+      )}
+
+      {!empty && (
+        <nav className="stepper" aria-label="Progress">
+          {steps.map((label, index) => (
+            <span key={label} style={{ display: "contents" }}>
+              {index > 0 && <span className="step-line" aria-hidden="true" />}
+              <span className={`step${index + 1 < currentStep ? " is-done" : index + 1 === currentStep ? " is-current" : ""}`}>
+                <span className="step-dot">{index + 1 < currentStep ? <Check size={13} strokeWidth={3} /> : index + 1}</span>
+                {label}
+              </span>
+            </span>
+          ))}
+        </nav>
+      )}
+
       {empty ? (
-        <section className="empty-state">
+        <section className="landing">
+          <span className="privacy-pill"><ShieldCheck size={14} /> 100% local · no uploads · no account</span>
+          <h1>Turn sensitive documents into <em>training data you can trust</em></h1>
+          <p className="landing-sub">
+            Drop in PDFs, books, or notes. DatasetForge extracts, OCRs, cleans,
+            deduplicates, and scrubs PII — entirely in your browser — then shows
+            you exactly where every row came from.
+          </p>
           {error && <div className="error-message" role="alert">{error}<button onClick={() => setError("")} aria-label="Dismiss error">×</button></div>}
           <div
             className={`dropzone${dragging ? " is-dragging" : ""}`}
@@ -759,6 +1063,7 @@ export default function Home() {
             }}
             role="button"
             tabIndex={0}
+            aria-label="Drop documents here or browse files"
           >
             <input
               ref={inputRef}
@@ -768,17 +1073,22 @@ export default function Home() {
               hidden
               onChange={(event) => event.target.files && void addFiles(event.target.files)}
             />
-            <strong>Drop PDFs, EPUBs, or notes</strong>
-            <span>or <span className="link-text">browse files</span></span>
-            <small>PDF · EPUB · Markdown · TXT · DOCX</small>
-            <small>Runs locally in your browser · No file size limit</small>
+            <span className="dropzone-icon"><UploadCloud size={27} /></span>
+            <strong>Drop your documents here</strong>
+            <span>or <span className="link-text">browse files</span> — scanned PDFs get OCR automatically</span>
+            <span className="format-chips" aria-hidden="true">
+              <span>PDF</span><span>EPUB</span><span>DOCX</span><span>Markdown</span><span>TXT</span>
+            </span>
           </div>
-          <button className="button button-primary sample-trigger" disabled={processing} onClick={addSample}>
-            Try the sample document
-          </button>
-          <button className="text-link paste-trigger" onClick={() => setPasteOpen((open) => !open)}>
-            {pasteOpen ? "Close paste box" : "Paste text instead"}
-          </button>
+          <div className="landing-actions">
+            <button className="button button-primary button-lg" disabled={processing} onClick={addSample}>
+              <Sparkles size={17} /> Try the sample document
+            </button>
+            <button className="button button-lg" onClick={() => setPasteOpen((open) => !open)}>
+              {pasteOpen ? "Close paste box" : "Paste text instead"}
+            </button>
+          </div>
+          <p className="landing-note">Free, runs offline after first load, works on books and case files alike.</p>
           {pasteOpen && (
             <div className="paste-box">
               <textarea
@@ -794,15 +1104,42 @@ export default function Home() {
             </div>
           )}
           {processing && <p className="progress-message" role="status">{progress}</p>}
+
+          <div className="eval-strip" aria-label="Measured quality">
+            <div className="eval-stat"><strong>1.00 F1</strong><span>PII detection on a 320-span labeled corpus with hard negatives</span></div>
+            <div className="eval-stat"><strong>95%</strong><span>OCR confidence on scanned pages, with per-chunk provenance</span></div>
+            <div className="eval-stat"><strong>0.70 F1</strong><span>Near-duplicate detection (MinHash + LSH) on planted clusters</span></div>
+            <div className="eval-stat"><strong>0 uploads</strong><span>Extraction, cleaning, and chunking all run in a Web Worker</span></div>
+          </div>
+          <p className="eval-caption">Synthetic-corpus numbers with stated limits — reproduce with <code>npm run eval</code>. See EVALS.md.</p>
+
+          <div className="how-it-works">
+            <div className="how-card">
+              <span className="how-icon"><FileText size={18} /></span>
+              <h3>1 · Add documents</h3>
+              <p>PDFs (including scanned, via OCR), EPUBs, Word docs, Markdown, or pasted notes.</p>
+            </div>
+            <div className="how-card">
+              <span className="how-icon"><ScanText size={18} /></span>
+              <h3>2 · Review the proof</h3>
+              <p>Quality report, per-chunk scores, page provenance, and a PII review you approve line by line.</p>
+            </div>
+            <div className="how-card">
+              <span className="how-icon"><Database size={18} /></span>
+              <h3>3 · Export anywhere</h3>
+              <p>Pretraining, Alpaca, or ShareGPT rows as JSONL, JSON, or CSV — metadata included.</p>
+            </div>
+          </div>
         </section>
       ) : (
         <div className="workspace">
           <aside className="sidebar">
-            <section className="sidebar-section">
+            <section className="card">
               <div className="section-heading"><h2>Sources</h2><span>{sources.length}</span></div>
               <ul className="source-list">
                 {pendingFiles.map((file) => (
-                  <li className="source-item pending-source" key={file.id}>
+                  <li className="source-item" key={file.id}>
+                    <span className="source-icon"><FileText size={16} /></span>
                     <div className="source-info">
                       <strong title={file.name}>{file.name}</strong>
                       <small role="status">{file.progress}</small>
@@ -811,6 +1148,7 @@ export default function Home() {
                 ))}
                 {sources.map((source) => (
                   <li className="source-item" key={source.id}>
+                    <span className="source-icon"><FileText size={16} /></span>
                     <div className="source-info">
                       <strong title={source.name}>{source.name}</strong>
                       <small>
@@ -839,7 +1177,7 @@ export default function Home() {
                 ))}
               </ul>
               <button className="add-files-button" disabled={processing || synthesizing} onClick={() => inputRef.current?.click()}>
-                + Add files
+                + Add more documents
               </button>
               <input
                 ref={inputRef}
@@ -852,29 +1190,30 @@ export default function Home() {
             </section>
 
             {quality && (
-              <section className="sidebar-section quality-report" aria-label="Quality report">
+              <section className="card quality-report" aria-label="Quality report">
                 <div className="section-heading"><h2>Quality report</h2></div>
-                <dl className="quality-grid">
-                  <div><dt>Pages extracted</dt><dd>{quality.totals.pagesExtracted.toLocaleString()}</dd></div>
-                  <div><dt>Pages OCR&apos;d</dt><dd>{quality.totals.ocrPages.toLocaleString()}</dd></div>
-                  <div><dt>Characters in</dt><dd>{quality.totals.charactersIn.toLocaleString()}</dd></div>
-                  <div><dt>After cleaning</dt><dd>{quality.totals.charactersCleaned.toLocaleString()}</dd></div>
-                  <div><dt>Header/footer lines removed</dt><dd>{quality.totals.headerFooterLinesRemoved.toLocaleString()}</dd></div>
-                  <div><dt>PII redactions</dt><dd>{quality.totals.piiRedactions.toLocaleString()} / {quality.totals.piiFound.toLocaleString()} found</dd></div>
-                  <div><dt>Mean chunk quality</dt><dd>{quality.totals.meanQualityScore.toFixed(2)}</dd></div>
-                  <div><dt>Low-quality chunks (&lt;0.4)</dt><dd>{quality.totals.lowQualityChunks.toLocaleString()}</dd></div>
-                  <div><dt>Chunks produced</dt><dd>{quality.totals.chunksProduced.toLocaleString()}</dd></div>
-                  <div><dt>Duplicates removed</dt><dd>{quality.totals.duplicatesRemoved.toLocaleString()}</dd></div>
-                  <div><dt>Dropped below min tokens</dt><dd>{quality.totals.chunksDroppedBelowMin.toLocaleString()} ({quality.totals.tokensDroppedBelowMin.toLocaleString()} tok)</dd></div>
+                <dl className="stat-grid">
+                  <div className="stat-tile"><dt>Mean chunk quality</dt><dd>{quality.totals.meanQualityScore.toFixed(2)}</dd></div>
+                  <div className="stat-tile"><dt>Chunks produced</dt><dd>{quality.totals.chunksProduced.toLocaleString()}</dd></div>
+                  <div className="stat-tile"><dt>Pages extracted</dt><dd>{quality.totals.pagesExtracted.toLocaleString()} <small>({quality.totals.ocrPages.toLocaleString()} OCR)</small></dd></div>
+                  <div className="stat-tile"><dt>PII redacted</dt><dd>{quality.totals.piiRedactions.toLocaleString()} <small>/ {quality.totals.piiFound.toLocaleString()} found</small></dd></div>
+                  <div className="stat-tile"><dt>Characters kept</dt><dd>{quality.totals.charactersIn ? Math.round((quality.totals.charactersCleaned / quality.totals.charactersIn) * 100) : 100}% <small>{quality.totals.charactersIn.toLocaleString()} → {quality.totals.charactersCleaned.toLocaleString()}</small></dd></div>
+                  <div className="stat-tile"><dt>Duplicates removed</dt><dd>{quality.totals.duplicatesRemoved.toLocaleString()}</dd></div>
+                  <div className="stat-tile"><dt>Header/footer lines</dt><dd>{quality.totals.headerFooterLinesRemoved.toLocaleString()} <small>removed</small></dd></div>
+                  <div className="stat-tile"><dt>Low-quality / dropped</dt><dd>{quality.totals.lowQualityChunks.toLocaleString()} <small>/ {quality.totals.chunksDroppedBelowMin.toLocaleString()} below min</small></dd></div>
                 </dl>
-                <div className="quality-histogram" aria-label="Chunk quality score histogram">
-                  {quality.scoreHistogram.map((count, bucket) => (
-                    <span
-                      key={bucket}
-                      title={`Score ${(bucket / 10).toFixed(1)}-${((bucket + 1) / 10).toFixed(1)}: ${count} chunks`}
-                      style={{ height: `${Math.max(8, (count / Math.max(1, ...quality.scoreHistogram)) * 100)}%` }}
-                    />
-                  ))}
+                <div className="histogram-wrap">
+                  <span>Chunk quality distribution</span>
+                  <div className="quality-histogram" role="img" aria-label={`Quality score histogram: ${quality.scoreHistogram.join(", ")} chunks per decile`}>
+                    {quality.scoreHistogram.map((count, bucket) => (
+                      <span
+                        key={bucket}
+                        title={`Score ${(bucket / 10).toFixed(1)}–${((bucket + 1) / 10).toFixed(1)}: ${count} chunks`}
+                        style={{ height: `${Math.max(7, (count / Math.max(1, ...quality.scoreHistogram)) * 100)}%` }}
+                      />
+                    ))}
+                  </div>
+                  <div className="histogram-axis"><span>0.0</span><span>0.5</span><span>1.0</span></div>
                 </div>
                 {quality.sources.map((source) => (
                   <details className="quality-source" key={source.sourceId}>
@@ -894,7 +1233,7 @@ export default function Home() {
               onBulk={bulkPii}
             />
 
-            <section className="sidebar-section">
+            <section className="card">
               <div className="section-heading"><h2>Output format</h2></div>
               <div className="segmented-control" role="group" aria-label="Output format">
                 {([
@@ -910,10 +1249,10 @@ export default function Home() {
                   >{label}</button>
                 ))}
               </div>
-            </section>
-
-            <section className="sidebar-section">
-              <div className="section-heading"><h2>Chunking</h2></div>
+              <button className="button preview-card-button" disabled={!rows.length} onClick={() => setPreviewOpen(true)}>
+                <Eye size={15} /> Preview output before downloading
+              </button>
+              <div className="section-heading" style={{ marginTop: 18 }}><h2>Chunking</h2></div>
               <label className="number-field">Target tokens
                 <input
                   type="number"
@@ -942,36 +1281,119 @@ export default function Home() {
               </label>
             </section>
 
-            <details className="cleaning-details">
-              <summary>Cleaning Rules</summary>
-              <label><input type="checkbox" checked={cleaning.removeHeaders} disabled={processing || synthesizing} onChange={(event) => updateCleaning("removeHeaders", event.target.checked)} /> Remove headers/footers</label>
-              <label><input type="checkbox" checked={cleaning.dehyphenate} disabled={processing || synthesizing} onChange={(event) => updateCleaning("dehyphenate", event.target.checked)} /> De-hyphenate</label>
-              <label><input type="checkbox" checked={cleaning.deduplicate} disabled={processing || synthesizing} onChange={(event) => updateCleaning("deduplicate", event.target.checked)} /> Deduplicate</label>
-              <label><input type="checkbox" checked={cleaning.scrubPii} disabled={processing || synthesizing} onChange={(event) => updateCleaning("scrubPii", event.target.checked)} /> Scrub PII</label>
-              <label><input type="checkbox" checked={cleaning.removeUrls} disabled={processing || synthesizing} onChange={(event) => updateCleaning("removeUrls", event.target.checked)} /> Remove URLs</label>
-              <label className="number-field" title="Near-duplicate Jaccard threshold. Lower removes more (eval: 0.5 balances precision/recall on planted clusters; see EVALS.md).">
-                Dedup threshold {(cleaning.dedupThreshold ?? 0.5).toFixed(2)}
-                <input
-                  type="range" min="0.3" max="0.9" step="0.05"
-                  value={cleaning.dedupThreshold ?? 0.5}
-                  disabled={processing || synthesizing || !cleaning.deduplicate}
-                  onChange={(event) => {
-                    const next = { ...cleaning, dedupThreshold: Number(event.target.value) };
-                    setCleaning(next);
-                    if (sources.length) scheduleRebuild(next, chunking);
-                  }}
-                />
+            <section className="card" aria-label="Train validation test splits">
+              <div className="section-heading"><h2>Splits & dataset card</h2></div>
+              <label className="check-row">
+                <input type="checkbox" checked={splitEnabled} disabled={!rows.length}
+                  onChange={(event) => setSplitEnabled(event.target.checked)} />
+                Split into train / validation / test
               </label>
-              <label className="number-field">Min tokens
-                <input type="number" min="0" step="1" value={chunking.minTokens} disabled={processing || synthesizing} onChange={(event) => {
-                  const value = Number(event.target.value);
-                  if (Number.isFinite(value) && value >= 0) updateChunking("minTokens", value);
-                }} />
-              </label>
+              <p className="saved-data-note">
+                Seeded and reproducible. Near-duplicate clusters never straddle
+                splits, so near-copies can&apos;t leak from train into test and
+                inflate your eval.
+              </p>
+              {splitEnabled && (
+                <>
+                  <div className="split-ratios">
+                    {(["train", "validation", "test"] as const).map((name) => (
+                      <label className="number-field" key={name}>
+                        {name === "validation" ? "Val" : name[0].toUpperCase() + name.slice(1)} %
+                        <input type="number" min="0" max="100" step="1"
+                          aria-label={`${name} percent`}
+                          value={splitPercents[name]}
+                          onChange={(event) => {
+                            const value = Math.min(100, Math.max(0, Number(event.target.value) || 0));
+                            setSplitPercents((current) => ({ ...current, [name]: value }));
+                          }} />
+                      </label>
+                    ))}
+                  </div>
+                  <label className="number-field">Seed
+                    <input type="number" step="1" value={splitSeed}
+                      onChange={(event) => setSplitSeed(Math.trunc(Number(event.target.value) || 0))} />
+                  </label>
+                  {splits ? (
+                    <>
+                      <div className="split-counts" aria-label="Split row counts">
+                        {(["train", "validation", "test"] as const).map((name) => (
+                          <div className="split-count" key={name}>
+                            <strong>{splits.counts[name].toLocaleString()}</strong>
+                            <span>{name}</span>
+                          </div>
+                        ))}
+                      </div>
+                      <p className="saved-data-note">
+                        {splits.clusterCount.toLocaleString()} near-duplicate clusters kept intact · seed {splits.seed}
+                      </p>
+                      {splits.warnings.map((warning) => (
+                        <p className="split-warning" key={warning} role="status">{warning}</p>
+                      ))}
+                    </>
+                  ) : (
+                    <p className="split-warning" role="status">Ratios must sum to more than 0.</p>
+                  )}
+                  <label className="number-field">Dataset license (required for the card)
+                    <input type="text" placeholder="e.g. cc-by-4.0, mit, other"
+                      value={license} onChange={(event) => setLicense(event.target.value)} />
+                  </label>
+                  <button className="button preview-card-button" disabled={!splits} onClick={() => setCardOpen(true)}>
+                    <Eye size={15} /> Preview dataset card
+                  </button>
+                  <button className="button button-primary preview-card-button" disabled={!splits}
+                    onClick={() => void downloadSplitZip()}>
+                    <Archive size={15} /> Download HF zip (splits + card)
+                  </button>
+                  <button className="button preview-card-button" disabled={!rows.length} onClick={downloadCard}>
+                    <Download size={15} /> Download card only (.md)
+                  </button>
+                </>
+              )}
+            </section>
+
+            <section className="card" aria-label="Saved session">
+              <div className="section-heading"><h2>Saved session</h2></div>
+              <p className="saved-data-note">
+                Your workspace auto-saves to this browser&apos;s IndexedDB so a
+                refresh doesn&apos;t lose it. Nothing is stored on a server.
+              </p>
+              <button className="button preview-card-button danger-link" onClick={() => void clearSavedData()}>
+                <Trash2 size={15} /> Clear saved data
+              </button>
+            </section>
+
+            <details className="card cleaning-details" open>
+              <summary>Cleaning rules</summary>
+              <div className="cleaning-body">
+                <label className="check-row"><input type="checkbox" checked={cleaning.removeHeaders} disabled={processing || synthesizing} onChange={(event) => updateCleaning("removeHeaders", event.target.checked)} /> Remove headers/footers</label>
+                <label className="check-row"><input type="checkbox" checked={cleaning.dehyphenate} disabled={processing || synthesizing} onChange={(event) => updateCleaning("dehyphenate", event.target.checked)} /> De-hyphenate</label>
+                <label className="check-row"><input type="checkbox" checked={cleaning.deduplicate} disabled={processing || synthesizing} onChange={(event) => updateCleaning("deduplicate", event.target.checked)} /> Deduplicate</label>
+                <label className="check-row"><input type="checkbox" checked={cleaning.scrubPii} disabled={processing || synthesizing} onChange={(event) => updateCleaning("scrubPii", event.target.checked)} /> Scrub PII</label>
+                <label className="check-row"><input type="checkbox" checked={cleaning.removeUrls} disabled={processing || synthesizing} onChange={(event) => updateCleaning("removeUrls", event.target.checked)} /> Remove URLs</label>
+                <label className="number-field" title="Near-duplicate Jaccard threshold. Lower removes more (eval: 0.5 balances precision/recall on planted clusters; see EVALS.md).">
+                  Dedup threshold {(cleaning.dedupThreshold ?? 0.5).toFixed(2)}
+                  <input
+                    type="range" min="0.3" max="0.9" step="0.05"
+                    value={cleaning.dedupThreshold ?? 0.5}
+                    disabled={processing || synthesizing || !cleaning.deduplicate}
+                    onChange={(event) => {
+                      const next = { ...cleaning, dedupThreshold: Number(event.target.value) };
+                      setCleaning(next);
+                      if (sources.length) scheduleRebuild(next, chunking);
+                    }}
+                  />
+                </label>
+                <label className="number-field">Min tokens
+                  <input type="number" min="0" step="1" value={chunking.minTokens} disabled={processing || synthesizing} onChange={(event) => {
+                    const value = Number(event.target.value);
+                    if (Number.isFinite(value) && value >= 0) updateChunking("minTokens", value);
+                  }} />
+                </label>
+              </div>
             </details>
 
             {format !== "pretraining" && (
-              <section className="sidebar-section synthesis-section">
+              <section className="card synthesis-section">
                 <div className="section-heading"><h2>Synthesis</h2></div>
                 <div className="segmented-control synthesis-toggle" role="group" aria-label="Synthesis mode">
                   <button className={synthesisMode === "offline" ? "selected" : ""} disabled={processing || synthesizing} onClick={() => void changeSynthesisMode("offline")}>Offline</button>
@@ -992,107 +1414,116 @@ export default function Home() {
           </aside>
 
           <section className="main-canvas" aria-label="Dataset inspector">
-            <div className="inspector-toolbar">
-              <div>
-                <h1>Dataset</h1>
-                <p>{duplicatesRemoved ? `${duplicatesRemoved.toLocaleString()} duplicates removed · ` : ""}{formatLabel}</p>
+            <div className="canvas-card">
+              <div className="inspector-toolbar">
+                <div>
+                  <h1>Dataset</h1>
+                  <p>{visibleRows.length.toLocaleString()} of {rows.length.toLocaleString()} rows · {formatLabel}{duplicatesRemoved ? ` · ${duplicatesRemoved.toLocaleString()} duplicates removed` : ""}</p>
+                </div>
+                <div className="filters">
+                  <label className="search-field">
+                    <Search size={15} aria-hidden="true" />
+                    <span className="sr-only">Search rows</span>
+                    <input
+                      type="search"
+                      placeholder="Search content or source…"
+                      value={search}
+                      onChange={(event) => { setSearch(event.target.value); setPage(0); }}
+                    />
+                  </label>
+                  <label className="range-field">Tokens ≥
+                    <input type="number" min="0" value={minFilter} onChange={(event) => {
+                      setMinFilter(Math.max(0, Number(event.target.value) || 0));
+                      setPage(0);
+                    }} />
+                  </label>
+                  <label className="range-field">≤
+                    <input type="number" min="0" placeholder="Any" value={Number.isFinite(maxFilter) ? maxFilter : ""} onChange={(event) => {
+                      const value = event.target.value ? Number(event.target.value) : Number.POSITIVE_INFINITY;
+                      setMaxFilter(value);
+                      setPage(0);
+                    }} />
+                  </label>
+                  <label className="range-field" title="Hide rows whose chunk quality score is below this">
+                    Quality ≥
+                    <input
+                      type="range" min="0" max="0.9" step="0.1" value={minQuality}
+                      onChange={(event) => { setMinQuality(Number(event.target.value)); setPage(0); }}
+                    />
+                    {minQuality.toFixed(1)}
+                  </label>
+                </div>
               </div>
-              <div className="filters">
-                <label className="search-field">
-                  <span className="sr-only">Search rows</span>
-                  <input
-                    type="search"
-                    placeholder="Search content or source…"
-                    value={search}
-                    onChange={(event) => { setSearch(event.target.value); setPage(0); }}
-                  />
-                </label>
-                <label className="range-field">Tokens ≥
-                  <input type="number" min="0" value={minFilter} onChange={(event) => {
-                    setMinFilter(Math.max(0, Number(event.target.value) || 0));
-                    setPage(0);
-                  }} />
-                </label>
-                <label className="range-field" title="Hide rows whose chunk quality score is below this">
-                  Quality ≥
-                  <input
-                    type="range" min="0" max="0.9" step="0.1" value={minQuality}
-                    onChange={(event) => { setMinQuality(Number(event.target.value)); setPage(0); }}
-                  />
-                  {minQuality.toFixed(1)}
-                </label>
-                <label className="range-field">≤
-                  <input type="number" min="0" placeholder="Any" value={Number.isFinite(maxFilter) ? maxFilter : ""} onChange={(event) => {
-                    const value = event.target.value ? Number(event.target.value) : Number.POSITIVE_INFINITY;
-                    setMaxFilter(value);
-                    setPage(0);
-                  }} />
-                </label>
-              </div>
-            </div>
 
-            {processing && <div className="processing-line" role="status">{progress}</div>}
-            {error && <div className="error-message" role="alert">{error}<button onClick={() => setError("")} aria-label="Dismiss error">×</button></div>}
+              {processing && <div className="processing-line" role="status"><span className="spinner" aria-hidden="true" />{progress}</div>}
+              {error && <div className="error-message" role="alert">{error}<button onClick={() => setError("")} aria-label="Dismiss error">×</button></div>}
 
-            <div className="table-scroll">
-              <table className="dataset-table">
-                <thead><tr><th>#</th><th>Source</th><th>Origin</th><th>Tokens</th><th>Quality</th><th>Content preview</th><th aria-label="Actions" /></tr></thead>
-                <tbody>
-                  {pageRows.map((row, index) => {
-                    const content = row.text ?? row.output ?? row.instruction ?? "";
-                    const rowNumber = currentPage * rowsPerPage + index + 1;
-                    const isExpanded = expandedRow === row.id;
-                    return (
-                      <tr key={row.id} className={isExpanded ? "expanded-row" : ""}>
-                        <td className="row-number">{rowNumber.toLocaleString()}</td>
-                        <td className="table-source" title={row.source}>{row.source}</td>
-                        <td className="table-origin" title={row.provenance ? `${row.source} ${provenanceLabel(row)}` : row.source}>{provenanceLabel(row)}</td>
-                        <td className="table-tokens">{row.tokenCount.toLocaleString()}</td>
-                        <td
-                          className="table-quality"
-                          title={row.qualityReasons?.length ? row.qualityReasons.join(", ") : "No quality issues detected"}
-                        >
-                          {row.qualityScore !== undefined ? row.qualityScore.toFixed(2) : "—"}
-                        </td>
-                        <td className="table-content">
-                          {isExpanded ? (
-                            <div className="row-editor">
-                              <textarea aria-label={`Edit row ${rowNumber} text`} value={editDraft} onChange={(event) => setEditDraft(event.target.value)} />
-                              <div><button className="text-link" onClick={() => setExpandedRow(null)}>Cancel</button><button className="button button-muted" onClick={() => saveRow(row.id)}>Save</button></div>
-                            </div>
-                          ) : (
-                            <button className="content-preview" title="Expand to inspect or edit" onClick={() => toggleRow(row)}>
-                              {format !== "pretraining" && row.instruction && <strong>{row.instruction} </strong>}
-                              {content}
-                            </button>
-                          )}
-                        </td>
-                        <td className="table-actions">
-                          <button className="remove-button" aria-label={`Delete row ${rowNumber}`} onClick={() => {
-                            setRows((current) => current.filter((item) => item.id !== row.id));
-                            if (isExpanded) setExpandedRow(null);
-                          }}>×</button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                  {!pageRows.length && (
-                    <tr><td className="table-empty" colSpan={7}>
-                      {rows.length ? "No rows match these filters." : processing ? "Processing sources…" : "No dataset rows yet."}
-                    </td></tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-            <footer className="pagination">
-              <span>
-                Showing {visibleRows.length ? (currentPage * rowsPerPage + 1).toLocaleString() : 0}–{Math.min((currentPage + 1) * rowsPerPage, visibleRows.length).toLocaleString()} of {visibleRows.length.toLocaleString()}
-              </span>
-              <div>
-                <button disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>Prev</button>
-                <button disabled={currentPage + 1 >= totalPages} onClick={() => setPage(currentPage + 1)}>Next</button>
+              <div className="table-scroll">
+                <table className="dataset-table">
+                  <thead><tr><th>#</th><th>Source</th><th>Origin</th><th>Tokens</th><th>Quality</th><th>Content preview</th><th aria-label="Actions" /></tr></thead>
+                  <tbody>
+                    {pageRows.map((row, index) => {
+                      const content = row.text ?? row.output ?? row.instruction ?? "";
+                      const rowNumber = currentPage * rowsPerPage + index + 1;
+                      const isExpanded = expandedRow === row.id;
+                      const qualityClass = row.qualityScore === undefined ? "" : row.qualityScore >= 0.7 ? " is-good" : row.qualityScore >= 0.4 ? " is-mid" : " is-low";
+                      return (
+                        <tr key={row.id} className={isExpanded ? "expanded-row" : ""}>
+                          <td className="row-number">{rowNumber.toLocaleString()}</td>
+                          <td className="table-source" title={row.source}>{row.source}</td>
+                          <td><span className="origin-pill" title={row.provenance ? `${row.source} ${provenanceLabel(row)}` : row.source}>{provenanceLabel(row)}</span></td>
+                          <td className="table-tokens">{row.tokenCount.toLocaleString()}</td>
+                          <td>
+                            <span
+                              className={`quality-badge${qualityClass}`}
+                              title={row.qualityReasons?.length ? row.qualityReasons.join(", ") : "No quality issues detected"}
+                            >
+                              {row.qualityScore !== undefined ? row.qualityScore.toFixed(2) : "—"}
+                            </span>
+                          </td>
+                          <td className="table-content">
+                            {isExpanded ? (
+                              <div className="row-editor">
+                                <textarea aria-label={`Edit row ${rowNumber} text`} value={editDraft} onChange={(event) => setEditDraft(event.target.value)} />
+                                <div><button className="text-link" onClick={() => setExpandedRow(null)}>Cancel</button><button className="button" onClick={() => saveRow(row.id)}>Save</button></div>
+                              </div>
+                            ) : (
+                              <>
+                                <button className="content-preview" title="Expand to inspect or edit" onClick={() => toggleRow(row)}>
+                                  {format !== "pretraining" && row.instruction && <strong>{row.instruction} </strong>}
+                                  {content}
+                                </button>
+                                <span className="expand-hint">Click to inspect / edit</span>
+                              </>
+                            )}
+                          </td>
+                          <td className="table-actions">
+                            <button className="remove-button" aria-label={`Delete row ${rowNumber}`} onClick={() => {
+                              setRows((current) => current.filter((item) => item.id !== row.id));
+                              if (isExpanded) setExpandedRow(null);
+                            }}>×</button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {!pageRows.length && (
+                      <tr><td className="table-empty" colSpan={7}>
+                        {rows.length ? "No rows match these filters." : processing ? "Processing sources…" : "No dataset rows yet."}
+                      </td></tr>
+                    )}
+                  </tbody>
+                </table>
               </div>
-            </footer>
+              <footer className="pagination">
+                <span>
+                  Showing {visibleRows.length ? (currentPage * rowsPerPage + 1).toLocaleString() : 0}–{Math.min((currentPage + 1) * rowsPerPage, visibleRows.length).toLocaleString()} of {visibleRows.length.toLocaleString()}
+                </span>
+                <div>
+                  <button disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>Prev</button>
+                  <button disabled={currentPage + 1 >= totalPages} onClick={() => setPage(currentPage + 1)}>Next</button>
+                </div>
+              </footer>
+            </div>
           </section>
         </div>
       )}
@@ -1130,6 +1561,42 @@ export default function Home() {
           </section>
         </div>
       )}
+
+      {cardOpen && (
+        <div className="modal-backdrop preview-backdrop" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setCardOpen(false);
+        }}>
+          <section className="preview-modal" role="dialog" aria-modal="true" aria-label="Dataset card preview">
+            <div className="modal-heading">
+              <h2><FileText size={17} aria-hidden="true" /> Dataset card (README.md)</h2>
+              <button className="icon-button" onClick={() => setCardOpen(false)} aria-label="Close dataset card preview">×</button>
+            </div>
+            <p className="preview-meta">
+              <span className="preview-filename">README.md</span>
+              <span>Ships inside the HF zip; fill in the license before publishing.</span>
+            </p>
+            <pre className="card-preview-code" tabIndex={0}>{generateDatasetCard(cardInput())}</pre>
+            <div className="preview-actions">
+              <button className="button" onClick={() => setCardOpen(false)}>Keep editing</button>
+              <button className="button" onClick={downloadCard}><Download size={15} /> Download card</button>
+              <button className="button button-primary" disabled={!splits} onClick={() => void downloadSplitZip()}>
+                <Archive size={15} /> Download HF zip
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      <ExportPreview
+        open={previewOpen}
+        rows={rows}
+        splits={splits ? { train: splits.train, validation: splits.validation, test: splits.test } : null}
+        format={format}
+        formatLabel={formatLabel}
+        extension={exportType}
+        onClose={() => setPreviewOpen(false)}
+        onExport={exportRows}
+      />
 
       <p className="sr-only" aria-live="polite">
         {processing ? progress : synthesizing ? `Synthesizing ${synthesisProgress}%` : ""}

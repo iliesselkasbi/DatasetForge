@@ -5,23 +5,18 @@ import { scoreChunk } from "@/lib/quality/score";
 import { removeDuplicateChunks } from "@/lib/cleaning/dedup";
 import { extractNotes } from "@/lib/parsers/notes";
 import { makeOfflineRows } from "@/lib/synthesizers/heuristic";
+import { clonePersistedSource, parsePersistedSource } from "@/lib/storage/db";
 import type {
   CleaningConfig,
-  PageProvenance,
   SourceQuality,
   ChunkConfig,
+  PersistedSource,
   PipelineRequest,
   PipelineResponse,
   PipelineResult,
   PiiFinding,
-  SourceFile,
   TextChunk,
 } from "@/lib/types";
-
-interface RawSource extends SourceFile {
-  pages: string[];
-  pageProvenance?: PageProvenance[];
-}
 
 const PREVIEW_LIMIT = 4000;
 
@@ -33,7 +28,7 @@ function preview(raw: string, cleaned: string) {
   };
 }
 
-const sources: RawSource[] = [];
+const sources: PersistedSource[] = [];
 let currentChunks: TextChunk[] = [];
 let jobQueue = Promise.resolve();
 
@@ -44,7 +39,7 @@ function post(message: PipelineResponse): void {
   self.postMessage(message);
 }
 
-async function readFile(file: File, requestId: number): Promise<RawSource> {
+async function readFile(file: File, requestId: number): Promise<PersistedSource> {
   const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const name = file.name;
   const lowerName = name.toLocaleLowerCase();
@@ -194,6 +189,17 @@ function rebuild(
 }
 
 async function handle(request: PipelineRequest): Promise<void> {
+  if (request.type === "snapshot") {
+    // Deep copy: the caller persists this; later worker mutations
+    // (remove-source, restore) must not alias into the saved record.
+    post({
+      requestId: request.requestId,
+      type: "snapshot",
+      sources: sources.map(clonePersistedSource),
+    });
+    return;
+  }
+
   if (request.type === "offline-rows") {
     post({
       requestId: request.requestId,
@@ -235,6 +241,30 @@ async function handle(request: PipelineRequest): Promise<void> {
       chunkCount: 0,
       pages: [request.text],
     });
+  } else if (request.type === "restore") {
+    // Validate before replacing anything: a malformed saved session must
+    // not wipe sources the user currently has loaded.
+    const restored: PersistedSource[] = [];
+    const seenIds = new Set<string>();
+    for (const entry of request.sources) {
+      const source = parsePersistedSource(entry);
+      if (source === null || seenIds.has(source.id)) {
+        throw new Error(
+          "Cannot restore the saved session: its source data is malformed. " +
+            "Your currently loaded sources were left unchanged.",
+        );
+      }
+      seenIds.add(source.id);
+      restored.push({
+        ...source,
+        // Derived fields are recomputed by rebuild; don't trust stored ones.
+        characterCount: source.pages.reduce((total, page) => total + page.length, 0),
+        chunkCount: 0,
+        ocrPageCount: undefined,
+      });
+    }
+    sources.length = 0;
+    sources.push(...restored);
   } else if (request.type === "remove-source" && request.sourceId) {
     const index = sources.findIndex((source) => source.id === request.sourceId);
     if (index >= 0) sources.splice(index, 1);

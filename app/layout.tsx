@@ -12,9 +12,34 @@ const geistMono = Geist_Mono({
   subsets: ["latin"],
 });
 
+const description =
+  "Turn sensitive documents into training data you can trust — extraction, OCR, PII scrubbing with human review, near-dedup, quality scoring, and provenance, entirely in your browser. No uploads.";
+
 export const metadata: Metadata = {
-  title: "DatasetForge — Browser Dataset Builder",
-  description: "Build clean training datasets from PDFs, EPUBs, and notes in your browser.",
+  title: "DatasetForge — Local-first dataset builder",
+  description,
+  keywords: [
+    "dataset builder",
+    "LLM training data",
+    "PII redaction",
+    "OCR",
+    "local-first",
+    "Alpaca",
+    "ShareGPT",
+    "JSONL",
+  ],
+  openGraph: {
+    title: "DatasetForge — Local-first dataset builder",
+    description,
+    type: "website",
+    images: [{ url: "/og.png", width: 1200, height: 630, alt: "DatasetForge landing page" }],
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: "DatasetForge — Local-first dataset builder",
+    description,
+    images: ["/og.png"],
+  },
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

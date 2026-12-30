@@ -1,5 +1,26 @@
 export type DatasetFormat = "pretraining" | "alpaca" | "sharegpt";
 
+/** File type of an export download. */
+export type ExportFileType = "jsonl" | "json" | "csv";
+
+/** How alpaca/sharegpt rows are produced: offline templates or BYOK AI. */
+export type SynthesisMode = "offline" | "ai";
+
+/**
+ * Train/validation/test split settings as persisted in a session:
+ * ratios as fractions summing to ~1 (default 0.9 / 0.05 / 0.05),
+ * shuffled deterministically by `seed`. Maps onto lib/export/splits.ts
+ * SplitOptions as `{ seed, ratios: { train, validation, test }, threshold }`.
+ */
+export interface SplitConfig {
+  train: number;
+  validation: number;
+  test: number;
+  seed: number;
+  /** Near-duplicate cluster Jaccard threshold; see SplitOptions. */
+  threshold?: number;
+}
+
 export type ExtractionMethod = "text" | "ocr";
 
 /** How one page/chapter of a source was extracted. Page is 1-based. */
@@ -37,6 +58,18 @@ export interface SourceFile {
   ocrPageCount?: number;
   preview?: SourcePreview;
 }
+
+/**
+ * A source with its extracted raw pages — the unit the pipeline worker
+ * holds in memory and the unit persisted to IndexedDB (see
+ * lib/storage/db.ts). `preview` is derived during rebuild and is stripped
+ * before persisting; `chunkCount`/`ocrPageCount` are likewise recomputed
+ * on every rebuild, so persisted values are informational only.
+ */
+export type PersistedSource = SourceFile & {
+  pages: string[];
+  pageProvenance?: PageProvenance[];
+};
 
 export type PiiType =
   | "email" | "phone" | "ssn" | "credit_card" | "ip" | "iban" | "api_key" | "dob";
@@ -174,6 +207,19 @@ export type PipelineRequest =
       requestId: number;
       type: "offline-rows";
       format: Exclude<DatasetFormat, "pretraining">;
+    }
+  | {
+      requestId: number;
+      /** Deep copy of the worker's raw sources, for persistence. */
+      type: "snapshot";
+    }
+  | {
+      requestId: number;
+      /** Replace all worker sources with `sources` and rebuild. */
+      type: "restore";
+      sources: PersistedSource[];
+      cleaning: CleaningConfig;
+      chunking: ChunkConfig;
     };
 
 export type PipelineResponse =
@@ -181,6 +227,7 @@ export type PipelineResponse =
   | { requestId: number; type: "progress"; message: string }
   | { requestId: number; type: "result"; result: PipelineResult }
   | { requestId: number; type: "rows"; rows: DatasetRow[] }
+  | { requestId: number; type: "snapshot"; sources: PersistedSource[] }
   | { requestId: number; type: "error"; message: string };
 
 export interface DatasetRow {

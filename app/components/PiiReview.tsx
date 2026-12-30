@@ -39,13 +39,18 @@ export function PiiReview({
   const accepted = findings.filter((finding) => finding.accepted).length;
 
   return (
-    <section className="sidebar-section pii-review" aria-label="PII review">
+    <section className="card pii-review" aria-label="PII review">
       <div className="section-heading">
         <h2>PII review</h2>
       </div>
+      <div className="pii-summary">
+        <span className="pii-chip">{findings.length} found</span>
+        <span className="pii-chip is-redacted">{accepted} redacted</span>
+        <span className="pii-chip is-kept">{findings.length - accepted} kept</span>
+      </div>
       <p className="muted-note">
-        {findings.length} found · {accepted} redacted · {findings.length - accepted} kept.
-        Names and addresses are not detected — check those manually.
+        Uncheck anything that should stay verbatim. Names and addresses are
+        not detected — check those manually.
       </p>
       {[...byType.entries()].map(([type, list]) => (
         <details className="pii-group" key={type} open={list.length <= 8}>
@@ -71,8 +76,9 @@ export function PiiReview({
                     onChange={() => onToggle(finding)}
                   />
                   <span className="pii-text">{finding.text}</span>
+                  <span className="pii-state">{finding.accepted ? "Redacted" : "Kept"}</span>
                 </label>
-                <span className="pii-context" title={finding.context}>
+                <span className="pii-context pii-context-meta" title={finding.context}>
                   {finding.sourceName}
                   {finding.page ? ` p.${finding.page}` : ""} · {finding.detector} ·{" "}
                   {Math.round(finding.confidence * 100)}%
