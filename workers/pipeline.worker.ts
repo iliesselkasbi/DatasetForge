@@ -36,7 +36,10 @@ let currentChunks: TextChunk[] = [];
 let jobQueue = Promise.resolve();
 
 function post(message: PipelineResponse): void {
-  self.postMessage(message, "*");
+  // DedicatedWorkerGlobalScope.postMessage takes (message, transfer?) —
+  // the Window-style "*" targetOrigin throws "Overload resolution failed"
+  // and silently kills every reply.
+  self.postMessage(message);
 }
 
 async function readFile(file: File, requestId: number): Promise<RawSource> {
@@ -209,6 +212,7 @@ async function handle(request: PipelineRequest): Promise<void> {
     if (index >= 0) sources.splice(index, 1);
   }
 
+  post({ requestId: request.requestId, type: "progress", message: "Processing sources…" });
   const result = rebuild(request.cleaning, request.chunking, errors);
   post({ requestId: request.requestId, type: "result", result });
 }
@@ -224,3 +228,6 @@ self.addEventListener("message", (event: MessageEvent<PipelineRequest>) => {
       });
     });
 });
+
+// Ready handshake: main thread waits for this before sending jobs.
+post({ type: "ready" });

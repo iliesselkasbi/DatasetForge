@@ -6,6 +6,7 @@ import { formatDataset } from "@/lib/export/formatters";
 import { extractEpub } from "@/lib/parsers/epub";
 import { extractPdf } from "@/lib/parsers/pdf";
 import { SAMPLE_NAME, SAMPLE_PAGES, SAMPLE_PAGE_PROVENANCE } from "@/lib/sample";
+import { PendingRequests } from "@/lib/worker/pending";
 import type {
   CleaningConfig,
   ChunkConfig,
@@ -167,10 +168,18 @@ export default function Home() {
   const [delayMs, setDelayMs] = useState(2000);
   const inputRef = useRef<HTMLInputElement>(null);
   const workerRef = useRef<Worker | null>(null);
-  const pendingRef = useRef(new Map<number, {
-    resolve: (response: PipelineReply) => void;
-    reject: (reason: Error) => void;
-  }>());
+  const workerReadyRef = useRef<Promise<void> | null>(null);
+  const spawnWorkerRef = useRef<(() => void) | null>(null);
+  const pendingRef = useRef<PendingRequests<PipelineReply> | null>(null);
+  if (!pendingRef.current) {
+    pendingRef.current = new PendingRequests<PipelineReply>(120_000, () => {
+      // Worker went silent: terminate and respawn so the next job can run.
+      workerRef.current?.terminate();
+      workerRef.current = null;
+      workerReadyRef.current = null;
+      spawnWorkerRef.current?.();
+    });
+  }
   const requestIdRef = useRef(0);
   const rebuildTimerRef = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -184,73 +193,103 @@ export default function Home() {
   const apiKey = keyDrafts[provider] ?? savedKeys[provider] ?? "";
 
   useEffect(() => {
-    const pendingRequests = pendingRef.current;
-    let worker: Worker;
-    try {
-      worker = new Worker(new URL("../workers/pipeline.worker.ts", import.meta.url), {
-        type: "module",
-      });
-    } catch (reason) {
-      const message = reason instanceof Error ? reason.message : "Could not start the local processing worker.";
-      window.setTimeout(() => setError(message), 0);
-      return;
-    }
+    const pendingRequests = pendingRef.current!;
+    let disposed = false;
 
-    const failWorker = (failure: Error) => {
-      worker.terminate();
-      if (workerRef.current === worker) workerRef.current = null;
-      for (const pending of pendingRequests.values()) pending.reject(failure);
-      pendingRequests.clear();
-      setError(failure.message);
-      setProcessing(false);
-      setProgress("");
-    };
-
-    workerRef.current = worker;
-    worker.onmessage = (event: MessageEvent<PipelineResponse>) => {
-      const response = event.data;
-      if (response.type === "progress") {
-        setProgress(response.message);
+    const spawnWorker = () => {
+      if (disposed) return;
+      let worker: Worker;
+      try {
+        worker = new Worker(new URL("../workers/pipeline.worker.ts", import.meta.url), {
+          type: "module",
+        });
+      } catch (reason) {
+        const message = reason instanceof Error ? reason.message : "Could not start the local processing worker.";
+        window.setTimeout(() => setError(message), 0);
         return;
       }
-      const pending = pendingRef.current.get(response.requestId);
-      if (!pending) return;
-      pendingRef.current.delete(response.requestId);
-      if (response.type === "error") pending.reject(new Error(response.message));
-      else pending.resolve(response);
+      workerRef.current = worker;
+      let readyTimer = 0;
+      workerReadyRef.current = new Promise<void>((resolve, reject) => {
+        readyTimer = window.setTimeout(() => {
+          reject(new Error("The local processing worker did not start within 20s. Reload the page to retry."));
+          failWorker(new Error("The local processing worker did not start within 20s. Reload the page to retry."));
+        }, 20_000);
+        worker.onmessage = (event: MessageEvent<PipelineResponse>) => {
+          const response = event.data;
+          if (response.type === "ready") {
+            window.clearTimeout(readyTimer);
+            resolve();
+            return;
+          }
+          if (response.type === "progress") {
+            pendingRequests.touch(response.requestId);
+            setProgress(response.message);
+            return;
+          }
+          if (response.type === "error") {
+            pendingRequests.reject(response.requestId, new Error(response.message));
+          } else {
+            pendingRequests.resolve(response.requestId, response);
+          }
+        };
+      });
+      // Avoid unhandled rejection if no job is waiting when startup fails.
+      workerReadyRef.current.catch(() => {});
+      const failWorker = (failure: Error) => {
+        window.clearTimeout(readyTimer);
+        worker.terminate();
+        if (workerRef.current === worker) {
+          workerRef.current = null;
+          workerReadyRef.current = null;
+        }
+        pendingRequests.rejectAll(failure);
+        setError(failure.message);
+        setProcessing(false);
+        setProgress("");
+      };
+      worker.onerror = (event) => {
+        event.preventDefault();
+        const message = event.error instanceof Error ? event.error.message : event.message;
+        failWorker(new Error(message || "The local processing worker stopped unexpectedly."));
+      };
+      worker.onmessageerror = () => {
+        failWorker(new Error("Could not read a message from the local processing worker."));
+      };
     };
-    worker.onerror = (event) => {
-      event.preventDefault();
-      const message = event.error instanceof Error ? event.error.message : event.message;
-      failWorker(new Error(message || "The local processing worker stopped unexpectedly."));
-    };
-    worker.onmessageerror = () => {
-      failWorker(new Error("Could not read a message from the local processing worker."));
-    };
+
+    spawnWorkerRef.current = spawnWorker;
+    spawnWorker();
     return () => {
-      worker.terminate();
+      disposed = true;
+      spawnWorkerRef.current = null;
+      workerRef.current?.terminate();
       workerRef.current = null;
-      for (const pending of pendingRequests.values()) {
-        pending.reject(new Error("The local processing worker was stopped."));
-      }
-      pendingRequests.clear();
+      workerReadyRef.current = null;
+      pendingRequests.rejectAll(new Error("The local processing worker was stopped."));
     };
   }, []);
 
-  const runWorker = useCallback((job: PipelineJob): Promise<PipelineReply> => {
+  const runWorker = useCallback(async (job: PipelineJob): Promise<PipelineReply> => {
+    if (!workerRef.current) spawnWorkerRef.current?.();
+    if (!workerReadyRef.current) {
+      throw new Error("The local processing worker is not available. Reload the page to retry.");
+    }
+    await workerReadyRef.current;
     const worker = workerRef.current;
-    if (!worker) return Promise.reject(new Error("The local processing worker is not ready yet."));
+    if (!worker) throw new Error("The local processing worker stopped. Please try again.");
     const requestId = ++requestIdRef.current;
-    return new Promise((resolve, reject) => {
-      const pendingRequests = pendingRef.current;
-      pendingRequests.set(requestId, { resolve, reject });
-      try {
-        worker.postMessage({ ...job, requestId });
-      } catch (reason) {
-        pendingRequests.delete(requestId);
-        reject(reason instanceof Error ? reason : new Error("Could not send work to the local processing worker."));
-      }
-    });
+    const pendingRequests = pendingRef.current!;
+    const reply = pendingRequests.add(requestId);
+    try {
+      worker.postMessage({ ...job, requestId });
+    } catch (reason) {
+      pendingRequests.reject(
+        requestId,
+        reason instanceof Error ? reason : new Error("Could not send work to the local processing worker."),
+      );
+    }
+    return reply;
   }, []);
 
   const visibleRows = useMemo(() => {

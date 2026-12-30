@@ -138,6 +138,7 @@ export type PipelineRequest =
     };
 
 export type PipelineResponse =
+  | { type: "ready" }
   | { requestId: number; type: "progress"; message: string }
   | { requestId: number; type: "result"; result: PipelineResult }
   | { requestId: number; type: "rows"; rows: DatasetRow[] }

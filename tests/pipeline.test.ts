@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { PendingRequests } from "@/lib/worker/pending";
 import { countTokens, createChunks } from "@/lib/chunking/chunker";
 import { removeDuplicateChunks } from "@/lib/cleaning/dedup";
 import { summarize } from "@/lib/synthesizers/results";
@@ -222,5 +223,34 @@ describe("export provenance metadata", () => {
       source: "doc.pdf", page_start: 2, page_end: 3,
       extraction: ["ocr"], ocr_confidence: 91,
     });
+  });
+});
+
+describe("PendingRequests (worker timeout)", () => {
+  it("rejects and fires onTimeout when the worker never replies", async () => {
+    vi.useFakeTimers();
+    const onTimeout = vi.fn();
+    const pending = new PendingRequests<string>(1000, onTimeout);
+    const reply = pending.add(1);
+    const assertion = expect(reply).rejects.toThrow(/did not respond/);
+    await vi.advanceTimersByTimeAsync(1001);
+    await assertion;
+    expect(onTimeout).toHaveBeenCalledWith(1);
+    expect(pending.size).toBe(0);
+    vi.useRealTimers();
+  });
+
+  it("progress touch extends the deadline; resolve clears it", async () => {
+    vi.useFakeTimers();
+    const pending = new PendingRequests<string>(1000, vi.fn());
+    const reply = pending.add(2);
+    await vi.advanceTimersByTimeAsync(900);
+    pending.touch(2);
+    await vi.advanceTimersByTimeAsync(900);
+    expect(pending.resolve(2, "done")).toBe(true);
+    await expect(reply).resolves.toBe("done");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(pending.size).toBe(0);
+    vi.useRealTimers();
   });
 });
