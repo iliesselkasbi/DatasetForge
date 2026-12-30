@@ -1,4 +1,5 @@
-import type { CleaningConfig } from "@/lib/types";
+import { applyRedactions, detectPii } from "@/lib/pii/detectors";
+import type { CleaningConfig, PiiFinding } from "@/lib/types";
 
 const HEADER_FOOTER_POSITIONS = [0, 1, -2, -1];
 
@@ -29,6 +30,14 @@ export interface CleanResult {
   text: string;
   piiRedactions: number;
   headerFooterLinesRemoved: number;
+  /** Every PII detection; accepted ones were redacted, rejected kept. */
+  piiFindings: PiiFinding[];
+}
+
+export interface CleanOptions {
+  sourceId?: string;
+  sourceName?: string;
+  page?: number;
 }
 
 export function cleanText(
@@ -43,6 +52,7 @@ export function cleanTextWithStats(
   input: string,
   config: CleaningConfig,
   pages?: string[],
+  options: CleanOptions = {},
 ): CleanResult {
   const repeatedLines =
     config.removeHeaders && pages && pages.length > 1
@@ -73,18 +83,19 @@ export function cleanTextWithStats(
   if (config.removeUrls) {
     text = text.replace(/\b(?:https?:\/\/|www\.)\S+/gi, "");
   }
-  let piiRedactions = 0;
+  // PII v2: validated detectors (lib/pii). Findings are always listed;
+  // only accepted ones redact, so the review UI can undo any span.
+  let piiFindings: PiiFinding[] = [];
   if (config.scrubPii) {
-    const redact = (pattern: RegExp, label: string) => {
-      text = text.replace(pattern, () => {
-        piiRedactions += 1;
-        return label;
-      });
-    };
-    redact(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "[EMAIL]");
-    redact(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, "[IP]");
-    redact(/\b(?:\+?\d[\d\s().-]{7,}\d)\b/g, "[PHONE]");
+    piiFindings = detectPii(text, {
+      sourceId: options.sourceId,
+      sourceName: options.sourceName,
+      page: options.page,
+      rejectedIds: config.rejectedPiiIds,
+    });
+    text = applyRedactions(text, piiFindings);
   }
+  const piiRedactions = piiFindings.filter((finding) => finding.accepted).length;
 
   const cleaned = text
     .split("\n")
@@ -94,5 +105,5 @@ export function cleanTextWithStats(
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
-  return { text: cleaned, piiRedactions, headerFooterLinesRemoved };
+  return { text: cleaned, piiRedactions, headerFooterLinesRemoved, piiFindings };
 }

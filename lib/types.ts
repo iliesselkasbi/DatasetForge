@@ -38,6 +38,33 @@ export interface SourceFile {
   preview?: SourcePreview;
 }
 
+export type PiiType =
+  | "email" | "phone" | "ssn" | "credit_card" | "ip" | "iban" | "api_key" | "dob";
+
+/** One PII detection. No redaction happens without a listed finding. */
+export interface PiiFinding {
+  id: string;
+  type: PiiType;
+  /** Offsets into the cleaned-page text the detector ran on. */
+  start: number;
+  end: number;
+  text: string;
+  /** +/-40 chars of surrounding context for the review UI. */
+  context: string;
+  confidence: number;
+  detector: string;
+  sourceId?: string;
+  sourceName?: string;
+  page?: number;
+  accepted: boolean;
+}
+
+export interface ChunkQuality {
+  /** 0-1 composite; deterministic and explainable (see lib/quality/score.ts). */
+  score: number;
+  reasons: string[];
+}
+
 export interface SourceQuality {
   sourceId: string;
   sourceName: string;
@@ -48,6 +75,10 @@ export interface SourceQuality {
   charactersCleaned: number;
   headerFooterLinesRemoved: number;
   piiRedactions: number;
+  piiFound: number;
+  piiRejected: number;
+  meanQualityScore: number;
+  lowQualityChunks: number;
   chunksBeforeDedup: number;
   chunksProduced: number;
   duplicatesRemoved: number;
@@ -62,6 +93,8 @@ export interface QualityTotals extends Omit<SourceQuality, "sourceId" | "sourceN
 export interface QualityReport {
   sources: SourceQuality[];
   totals: QualityTotals;
+  /** 10 buckets, bucket i = chunks with score in [i/10, (i+1)/10). */
+  scoreHistogram: number[];
 }
 
 export interface CleaningConfig {
@@ -70,6 +103,10 @@ export interface CleaningConfig {
   dehyphenate: boolean;
   deduplicate: boolean;
   scrubPii: boolean;
+  /** Near-duplicate Jaccard threshold (default 0.5, see EVALS.md sweep). */
+  dedupThreshold?: number;
+  /** PII finding ids the user rejected in review; those spans stay unredacted. */
+  rejectedPiiIds?: string[];
 }
 
 export interface ChunkConfig {
@@ -85,6 +122,7 @@ export interface TextChunk {
   text: string;
   tokenCount: number;
   provenance: ChunkProvenance;
+  quality?: ChunkQuality;
 }
 
 export interface PipelineResult {
@@ -92,6 +130,7 @@ export interface PipelineResult {
   chunks: TextChunk[];
   duplicatesRemoved: number;
   quality: QualityReport;
+  piiFindings: PiiFinding[];
   errors: string[];
 }
 
@@ -149,6 +188,8 @@ export interface DatasetRow {
   source: string;
   tokenCount: number;
   provenance?: ChunkProvenance;
+  qualityScore?: number;
+  qualityReasons?: string[];
   text?: string;
   instruction?: string;
   input?: string;

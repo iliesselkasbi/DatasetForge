@@ -11,12 +11,12 @@ function fingerprint(text: string): string {
   return (hash >>> 0).toString(16);
 }
 
-function shingles(text: string): Set<number> {
+function shingles(text: string, size = 5): Set<number> {
   const words = normalize(text).split(" ").filter(Boolean);
   const grams = new Set<number>();
-  for (let i = 0; i <= words.length - 5; i += 1) {
+  for (let i = 0; i <= words.length - size; i += 1) {
     let hash = 2166136261;
-    for (const char of words.slice(i, i + 5).join(" ")) {
+    for (const char of words.slice(i, i + size).join(" ")) {
       hash ^= char.charCodeAt(0);
       hash = Math.imul(hash, 16777619);
     }
@@ -51,18 +51,30 @@ function minhashes(grams: Set<number>): number[] {
   return minima;
 }
 
+export interface DedupOptions {
+  /** Jaccard threshold above which a chunk is a near-duplicate. */
+  threshold?: number;
+  /** Word-shingle size for MinHash signatures. */
+  shingleSize?: number;
+}
+
 export function removeDuplicateChunks<T extends { text: string }>(
   chunks: T[],
-  threshold = 0.85,
+  options: DedupOptions | number = {},
 ): { chunks: T[]; removed: number } {
+  const threshold = typeof options === "number" ? options : options.threshold ?? 0.5;
+  const shingleSize = typeof options === "number" ? 3 : options.shingleSize ?? 3;
   const kept: T[] = [];
+  // Cache kept signatures; recomputing shingles per candidate was O(n^2)
+  // in text length (spec §3.4).
+  const keptSignatures: Array<Set<number>> = [];
   const fingerprints = new Set<string>();
   const bands = Array.from({ length: 16 }, () => new Map<string, number[]>());
 
   for (const chunk of chunks) {
     const key = fingerprint(chunk.text);
     if (fingerprints.has(key)) continue;
-    const signature = shingles(chunk.text);
+    const signature = shingles(chunk.text, shingleSize);
     const hashes = minhashes(signature);
     const keys = Array.from({ length: bands.length }, (_, band) =>
       hashes.slice(band * 4, band * 4 + 4).join(":"),
@@ -72,7 +84,7 @@ export function removeDuplicateChunks<T extends { text: string }>(
       for (const index of bands[band].get(keys[band]) ?? []) candidates.add(index);
     }
     const duplicate = [...candidates].some((index) =>
-      jaccard(shingles(kept[index].text), signature) > threshold,
+      jaccard(keptSignatures[index], signature) > threshold,
     );
     if (duplicate) continue;
 
@@ -84,7 +96,20 @@ export function removeDuplicateChunks<T extends { text: string }>(
       bands[band].set(keys[band], posting);
     }
     kept.push(chunk);
+    keptSignatures.push(signature);
   }
 
   return { chunks: kept, removed: chunks.length - kept.length };
+}
+
+/** Exact Jaccard similarity of word-shingle sets; used by the dedup eval. */
+export function chunkSimilarity(a: string, b: string, shingleSize = 3): number {
+  return jaccard(shingles(a, shingleSize), shingles(b, shingleSize));
+}
+
+export function shingleSet(text: string, shingleSize = 3): Set<number> {
+  return shingles(text, shingleSize);
+}
+export function jaccardSets(a: Set<number>, b: Set<number>): number {
+  return jaccard(a, b);
 }

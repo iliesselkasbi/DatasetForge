@@ -8,7 +8,8 @@
     "start": "next start",
     "lint": "eslint",
     "typecheck": "next typegen && tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "eval": "vitest run evals/evals.test.ts"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.115",
@@ -19,6 +20,7 @@
     "ai": "^7.1.1",
     "js-tiktoken": "^1.0.21",
     "jszip": "^3.10.2",
+    "libphonenumber-js": "^1.13.19",
     "lucide-react": "^1.87.0",
     "mammoth": "^1.13.0",
     "next": "16.5.0",

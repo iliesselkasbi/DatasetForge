@@ -148,7 +148,7 @@ describe("quality report", () => {
     const base: SourceQuality = {
       sourceId: "a", sourceName: "a.pdf", kind: "pdf", pagesExtracted: 3, ocrPages: 1,
       charactersIn: 1000, charactersCleaned: 800, headerFooterLinesRemoved: 6,
-      piiRedactions: 2, chunksBeforeDedup: 5, chunksProduced: 4,
+      piiRedactions: 2, piiFound: 3, piiRejected: 1, meanQualityScore: 0.8, lowQualityChunks: 0, chunksBeforeDedup: 5, chunksProduced: 4,
       duplicatesRemoved: 1, chunksDroppedBelowMin: 1, tokensDroppedBelowMin: 12,
     };
     const report = buildQualityReport([base, { ...base, sourceId: "b", sourceName: "b.pdf" }]);
@@ -163,7 +163,7 @@ describe("quality report", () => {
 
   it("counts PII redactions and removed header lines", () => {
     const pages = [
-      "Field Guide\nContact jane@example.com or 555-014-2200 for access.\nDraft",
+      "Field Guide\nContact jane@example.com or (415) 555-0132 for access.\nDraft",
       "Field Guide\nThe mirror lives at 192.168.10.24 for the team.\nDraft",
     ];
     const result = cleanTextWithStats(pages.join("\n\n"), {

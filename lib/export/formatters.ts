@@ -1,14 +1,16 @@
 import type { DatasetFormat, DatasetRow } from "@/lib/types";
 
 function metadataFor(row: DatasetRow): Record<string, unknown> {
-  if (!row.provenance) return {};
-  const { sourceName, pageStart, pageEnd, extractionMethods, ocrConfidence } = row.provenance;
+  if (!row.provenance && row.qualityScore === undefined) return {};
+  const { sourceName, pageStart, pageEnd, extractionMethods, ocrConfidence } =
+    row.provenance ?? { sourceName: row.source, extractionMethods: [] as string[] };
   return {
     metadata: {
       source: sourceName,
       ...(pageStart !== undefined ? { page_start: pageStart, page_end: pageEnd } : {}),
       extraction: extractionMethods,
       ...(ocrConfidence !== undefined ? { ocr_confidence: ocrConfidence } : {}),
+      ...(row.qualityScore !== undefined ? { quality_score: row.qualityScore } : {}),
     },
   };
 }

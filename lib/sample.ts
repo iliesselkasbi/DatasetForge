@@ -33,7 +33,7 @@ export const SAMPLE_PAGES: string[] = [
     "# Getting Started",
     paragraph("Provenance", "A chunk without a source page is an orphan."),
     paragraph("Cleaning", "Headers and footers repeat on every page and pollute training data."),
-    "Questions about this guide go to field-guide@example.com or call 555-014-2200.",
+    "Questions about this guide go to field-guide@example.com or call (415) 555-0132.",
     DUPLICATE,
     FOOTER,
   ].join("\n\n"),

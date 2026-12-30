@@ -13,6 +13,8 @@ export function makeOfflineRows(
         text: chunk.text,
         tokenCount: chunk.tokenCount,
         provenance: chunk.provenance,
+        qualityScore: chunk.quality?.score,
+        qualityReasons: chunk.quality?.reasons,
       }];
     }
 
@@ -33,6 +35,8 @@ export function makeOfflineRows(
         output: body,
         tokenCount: countTokens(body),
         provenance: chunk.provenance,
+        qualityScore: chunk.quality?.score,
+        qualityReasons: chunk.quality?.reasons,
       };
       if (format === "sharegpt") {
         row.conversations = [
@@ -55,6 +59,8 @@ export function makeOfflineRows(
         output,
         tokenCount: countTokens(`${instruction} ${output}`),
         provenance: chunk.provenance,
+        qualityScore: chunk.quality?.score,
+        qualityReasons: chunk.quality?.reasons,
       };
       if (format === "sharegpt") {
         row.conversations = [

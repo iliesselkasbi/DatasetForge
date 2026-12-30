@@ -1,6 +1,7 @@
 import { createChunksWithStats } from "@/lib/chunking/chunker";
 import { cleanTextWithStats } from "@/lib/cleaning/cleaner";
-import { buildQualityReport } from "@/lib/quality/report";
+import { buildQualityReport, scoreHistogram } from "@/lib/quality/report";
+import { scoreChunk } from "@/lib/quality/score";
 import { removeDuplicateChunks } from "@/lib/cleaning/dedup";
 import { extractNotes } from "@/lib/parsers/notes";
 import { makeOfflineRows } from "@/lib/synthesizers/heuristic";
@@ -12,6 +13,7 @@ import type {
   PipelineRequest,
   PipelineResponse,
   PipelineResult,
+  PiiFinding,
   SourceFile,
   TextChunk,
 } from "@/lib/types";
@@ -75,9 +77,15 @@ function rebuild(
   const prepared = sources.map((source) => {
     let piiRedactions = 0;
     let headerFooterLinesRemoved = 0;
+    const piiFindings: PiiFinding[] = [];
     const pages = source.pages.map((rawPage, index) => {
-      const result = cleanTextWithStats(rawPage, cleaning, source.pages);
+      const result = cleanTextWithStats(rawPage, cleaning, source.pages, {
+        sourceId: source.id,
+        sourceName: source.name,
+        page: source.pageProvenance?.[index]?.page ?? index + 1,
+      });
       piiRedactions += result.piiRedactions;
+      piiFindings.push(...result.piiFindings);
       headerFooterLinesRemoved += result.headerFooterLinesRemoved;
       const provenance = source.pageProvenance?.[index];
       return {
@@ -88,7 +96,7 @@ function rebuild(
       };
     });
     const cleanedText = pages.map((page) => page.text).filter(Boolean).join("\n\n");
-    return { source, pages, cleanedText, piiRedactions, headerFooterLinesRemoved };
+    return { source, pages, cleanedText, piiRedactions, headerFooterLinesRemoved, piiFindings };
   });
 
   const { chunks: allChunks, droppedBySource } = createChunksWithStats(
@@ -101,8 +109,11 @@ function rebuild(
     chunking,
   );
   const deduplicated = cleaning.deduplicate
-    ? removeDuplicateChunks(allChunks)
+    ? removeDuplicateChunks(allChunks, { threshold: cleaning.dedupThreshold })
     : { chunks: allChunks, removed: 0 };
+  for (const chunk of deduplicated.chunks) {
+    chunk.quality = scoreChunk(chunk.text, chunk.provenance.ocrConfidence);
+  }
   currentChunks = deduplicated.chunks;
 
   const countBySource = (chunks: TextChunk[]) => {
@@ -114,7 +125,7 @@ function rebuild(
   const chunksBySource = countBySource(deduplicated.chunks);
 
   const qualitySources: SourceQuality[] = prepared.map(
-    ({ source, pages, cleanedText, piiRedactions, headerFooterLinesRemoved }) => {
+    ({ source, pages, cleanedText, piiRedactions, headerFooterLinesRemoved, piiFindings }) => {
       const before = beforeBySource.get(source.id) ?? 0;
       const produced = chunksBySource.get(source.id) ?? 0;
       const dropped = droppedBySource.get(source.id) ?? { chunks: 0, tokens: 0 };
@@ -128,6 +139,17 @@ function rebuild(
         charactersCleaned: cleanedText.length,
         headerFooterLinesRemoved,
         piiRedactions,
+        piiFound: piiFindings.length,
+        piiRejected: piiFindings.filter((finding) => !finding.accepted).length,
+        meanQualityScore: (() => {
+          const own = deduplicated.chunks.filter((chunk) => chunk.sourceId === source.id);
+          return own.length
+            ? own.reduce((sum, chunk) => sum + (chunk.quality?.score ?? 0), 0) / own.length
+            : 0;
+        })(),
+        lowQualityChunks: deduplicated.chunks.filter(
+          (chunk) => chunk.sourceId === source.id && (chunk.quality?.score ?? 1) < 0.4,
+        ).length,
         chunksBeforeDedup: before,
         chunksProduced: produced,
         duplicatesRemoved: before - produced,
@@ -160,7 +182,13 @@ function rebuild(
     })),
     chunks: deduplicated.chunks,
     duplicatesRemoved: deduplicated.removed,
-    quality: buildQualityReport(qualitySources),
+    quality: {
+      ...buildQualityReport(qualitySources),
+      scoreHistogram: scoreHistogram(
+        deduplicated.chunks.map((chunk) => chunk.quality?.score ?? 0),
+      ),
+    },
+    piiFindings: prepared.flatMap((entry) => entry.piiFindings).slice(0, 2000),
     errors: warnings,
   };
 }

@@ -164,3 +164,16 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .source-preview strong { display: block; margin-top: 8px; font-size: 10px; }
 .source-preview pre { max-height: 180px; overflow: auto; margin: 4px 0 0; padding: 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--soft); font-family: var(--font-mono), monospace; font-size: 10px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
 .table-origin { color: var(--muted) !important; font-family: var(--font-mono), monospace; font-size: 10px !important; white-space: nowrap; }
+
+/* Phase 1: PII review + quality histogram */
+.pii-review .pii-group { margin-top: 0.5rem; }
+.pii-bulk { display: flex; gap: 0.75rem; margin: 0.25rem 0; }
+.pii-list { list-style: none; margin: 0; padding: 0; max-height: 320px; overflow: auto; }
+.pii-list li { padding: 0.35rem 0; border-bottom: 1px solid var(--border, #e5e7eb); font-size: 0.82rem; }
+.pii-list .pii-kept { opacity: 0.55; }
+.pii-text { font-family: ui-monospace, monospace; word-break: break-all; }
+.pii-context { display: block; color: var(--muted, #6b7280); font-size: 0.75rem; word-break: break-word; }
+.quality-histogram { display: flex; align-items: flex-end; gap: 2px; height: 40px; margin: 0.5rem 0; }
+.quality-histogram span { flex: 1; background: var(--accent, #2563eb); min-height: 3px; border-radius: 2px 2px 0 0; }
+.table-quality { font-variant-numeric: tabular-nums; }
+.table-origin { min-width: 110px; }

@@ -7,6 +7,7 @@ import { extractEpub } from "@/lib/parsers/epub";
 import { extractPdf } from "@/lib/parsers/pdf";
 import { SAMPLE_NAME, SAMPLE_PAGES, SAMPLE_PAGE_PROVENANCE } from "@/lib/sample";
 import { PendingRequests } from "@/lib/worker/pending";
+import { PiiReview } from "@/app/components/PiiReview";
 import type {
   CleaningConfig,
   ChunkConfig,
@@ -15,6 +16,8 @@ import type {
   PipelineRequest,
   PipelineResponse,
   PipelineResult,
+  PiiFinding,
+  PiiType,
   ProviderName,
   QualityReport,
   SourceFile,
@@ -27,6 +30,8 @@ const initialCleaning: CleaningConfig = {
   dehyphenate: true,
   deduplicate: true,
   scrubPii: false,
+  dedupThreshold: 0.5,
+  rejectedPiiIds: [],
 };
 
 const initialChunking: ChunkConfig = {
@@ -110,6 +115,8 @@ function rowsFromChunks(chunks: TextChunk[]): DatasetRow[] {
     text: chunk.text,
     tokenCount: chunk.tokenCount,
     provenance: chunk.provenance,
+    qualityScore: chunk.quality?.score,
+    qualityReasons: chunk.quality?.reasons,
   }));
 }
 
@@ -139,6 +146,8 @@ export default function Home() {
   const [chunks, setChunks] = useState<TextChunk[]>([]);
   const [duplicatesRemoved, setDuplicatesRemoved] = useState(0);
   const [quality, setQuality] = useState<QualityReport | null>(null);
+  const [piiFindings, setPiiFindings] = useState<PiiFinding[]>([]);
+  const [minQuality, setMinQuality] = useState(0);
   const [cleaning, setCleaning] = useState(initialCleaning);
   const [chunking, setChunking] = useState(initialChunking);
   const [format, setFormat] = useState<DatasetFormat>("pretraining");
@@ -299,9 +308,10 @@ export default function Home() {
         `${row.text ?? ""} ${row.instruction ?? ""} ${row.output ?? ""} ${row.source}`.toLocaleLowerCase();
       return searchable.includes(query) &&
         row.tokenCount >= minFilter &&
-        row.tokenCount <= maxFilter;
+        row.tokenCount <= maxFilter &&
+        (row.qualityScore === undefined || row.qualityScore >= minQuality);
     });
-  }, [rows, search, minFilter, maxFilter]);
+  }, [rows, search, minFilter, maxFilter, minQuality]);
   const totalPages = Math.ceil(visibleRows.length / rowsPerPage);
   const currentPage = Math.min(page, Math.max(totalPages - 1, 0));
   const pageRows = visibleRows.slice(currentPage * rowsPerPage, (currentPage + 1) * rowsPerPage);
@@ -312,6 +322,7 @@ export default function Home() {
     setChunks(result.chunks);
     setDuplicatesRemoved(result.duplicatesRemoved);
     setQuality(result.quality);
+    setPiiFindings(result.piiFindings);
     setPage(0);
     if (format === "pretraining") {
       setRows(rowsFromChunks(result.chunks));
@@ -507,6 +518,28 @@ export default function Home() {
     const next = { ...cleaning, [key]: value };
     setCleaning(next);
     if (sources.length) scheduleRebuild(next, chunking);
+  };
+
+  const applyPiiDecisions = (rejectedPiiIds: string[]) => {
+    const next = { ...cleaning, rejectedPiiIds };
+    setCleaning(next);
+    if (sources.length) scheduleRebuild(next, chunking);
+  };
+
+  const togglePiiFinding = (finding: PiiFinding) => {
+    const rejected = new Set(cleaning.rejectedPiiIds ?? []);
+    if (finding.accepted) rejected.add(finding.id);
+    else rejected.delete(finding.id);
+    applyPiiDecisions([...rejected]);
+  };
+
+  const bulkPii = (type: PiiType, accept: boolean) => {
+    const rejected = new Set(cleaning.rejectedPiiIds ?? []);
+    for (const finding of piiFindings.filter((item) => item.type === type)) {
+      if (accept) rejected.delete(finding.id);
+      else rejected.add(finding.id);
+    }
+    applyPiiDecisions([...rejected]);
   };
 
   const updateChunking = (key: keyof ChunkConfig, value: number) => {
@@ -827,11 +860,22 @@ export default function Home() {
                   <div><dt>Characters in</dt><dd>{quality.totals.charactersIn.toLocaleString()}</dd></div>
                   <div><dt>After cleaning</dt><dd>{quality.totals.charactersCleaned.toLocaleString()}</dd></div>
                   <div><dt>Header/footer lines removed</dt><dd>{quality.totals.headerFooterLinesRemoved.toLocaleString()}</dd></div>
-                  <div><dt>PII redactions</dt><dd>{quality.totals.piiRedactions.toLocaleString()}</dd></div>
+                  <div><dt>PII redactions</dt><dd>{quality.totals.piiRedactions.toLocaleString()} / {quality.totals.piiFound.toLocaleString()} found</dd></div>
+                  <div><dt>Mean chunk quality</dt><dd>{quality.totals.meanQualityScore.toFixed(2)}</dd></div>
+                  <div><dt>Low-quality chunks (&lt;0.4)</dt><dd>{quality.totals.lowQualityChunks.toLocaleString()}</dd></div>
                   <div><dt>Chunks produced</dt><dd>{quality.totals.chunksProduced.toLocaleString()}</dd></div>
                   <div><dt>Duplicates removed</dt><dd>{quality.totals.duplicatesRemoved.toLocaleString()}</dd></div>
                   <div><dt>Dropped below min tokens</dt><dd>{quality.totals.chunksDroppedBelowMin.toLocaleString()} ({quality.totals.tokensDroppedBelowMin.toLocaleString()} tok)</dd></div>
                 </dl>
+                <div className="quality-histogram" aria-label="Chunk quality score histogram">
+                  {quality.scoreHistogram.map((count, bucket) => (
+                    <span
+                      key={bucket}
+                      title={`Score ${(bucket / 10).toFixed(1)}-${((bucket + 1) / 10).toFixed(1)}: ${count} chunks`}
+                      style={{ height: `${Math.max(8, (count / Math.max(1, ...quality.scoreHistogram)) * 100)}%` }}
+                    />
+                  ))}
+                </div>
                 {quality.sources.map((source) => (
                   <details className="quality-source" key={source.sourceId}>
                     <summary>{source.sourceName}</summary>
@@ -842,6 +886,13 @@ export default function Home() {
                 ))}
               </section>
             )}
+
+            <PiiReview
+              findings={piiFindings}
+              disabled={processing || synthesizing}
+              onToggle={togglePiiFinding}
+              onBulk={bulkPii}
+            />
 
             <section className="sidebar-section">
               <div className="section-heading"><h2>Output format</h2></div>
@@ -898,6 +949,19 @@ export default function Home() {
               <label><input type="checkbox" checked={cleaning.deduplicate} disabled={processing || synthesizing} onChange={(event) => updateCleaning("deduplicate", event.target.checked)} /> Deduplicate</label>
               <label><input type="checkbox" checked={cleaning.scrubPii} disabled={processing || synthesizing} onChange={(event) => updateCleaning("scrubPii", event.target.checked)} /> Scrub PII</label>
               <label><input type="checkbox" checked={cleaning.removeUrls} disabled={processing || synthesizing} onChange={(event) => updateCleaning("removeUrls", event.target.checked)} /> Remove URLs</label>
+              <label className="number-field" title="Near-duplicate Jaccard threshold. Lower removes more (eval: 0.5 balances precision/recall on planted clusters; see EVALS.md).">
+                Dedup threshold {(cleaning.dedupThreshold ?? 0.5).toFixed(2)}
+                <input
+                  type="range" min="0.3" max="0.9" step="0.05"
+                  value={cleaning.dedupThreshold ?? 0.5}
+                  disabled={processing || synthesizing || !cleaning.deduplicate}
+                  onChange={(event) => {
+                    const next = { ...cleaning, dedupThreshold: Number(event.target.value) };
+                    setCleaning(next);
+                    if (sources.length) scheduleRebuild(next, chunking);
+                  }}
+                />
+              </label>
               <label className="number-field">Min tokens
                 <input type="number" min="0" step="1" value={chunking.minTokens} disabled={processing || synthesizing} onChange={(event) => {
                   const value = Number(event.target.value);
@@ -949,6 +1013,14 @@ export default function Home() {
                     setPage(0);
                   }} />
                 </label>
+                <label className="range-field" title="Hide rows whose chunk quality score is below this">
+                  Quality ≥
+                  <input
+                    type="range" min="0" max="0.9" step="0.1" value={minQuality}
+                    onChange={(event) => { setMinQuality(Number(event.target.value)); setPage(0); }}
+                  />
+                  {minQuality.toFixed(1)}
+                </label>
                 <label className="range-field">≤
                   <input type="number" min="0" placeholder="Any" value={Number.isFinite(maxFilter) ? maxFilter : ""} onChange={(event) => {
                     const value = event.target.value ? Number(event.target.value) : Number.POSITIVE_INFINITY;
@@ -964,7 +1036,7 @@ export default function Home() {
 
             <div className="table-scroll">
               <table className="dataset-table">
-                <thead><tr><th>#</th><th>Source</th><th>Origin</th><th>Tokens</th><th>Content preview</th><th aria-label="Actions" /></tr></thead>
+                <thead><tr><th>#</th><th>Source</th><th>Origin</th><th>Tokens</th><th>Quality</th><th>Content preview</th><th aria-label="Actions" /></tr></thead>
                 <tbody>
                   {pageRows.map((row, index) => {
                     const content = row.text ?? row.output ?? row.instruction ?? "";
@@ -976,6 +1048,12 @@ export default function Home() {
                         <td className="table-source" title={row.source}>{row.source}</td>
                         <td className="table-origin" title={row.provenance ? `${row.source} ${provenanceLabel(row)}` : row.source}>{provenanceLabel(row)}</td>
                         <td className="table-tokens">{row.tokenCount.toLocaleString()}</td>
+                        <td
+                          className="table-quality"
+                          title={row.qualityReasons?.length ? row.qualityReasons.join(", ") : "No quality issues detected"}
+                        >
+                          {row.qualityScore !== undefined ? row.qualityScore.toFixed(2) : "—"}
+                        </td>
                         <td className="table-content">
                           {isExpanded ? (
                             <div className="row-editor">
@@ -999,7 +1077,7 @@ export default function Home() {
                     );
                   })}
                   {!pageRows.length && (
-                    <tr><td className="table-empty" colSpan={6}>
+                    <tr><td className="table-empty" colSpan={7}>
                       {rows.length ? "No rows match these filters." : processing ? "Processing sources…" : "No dataset rows yet."}
                     </td></tr>
                   )}
