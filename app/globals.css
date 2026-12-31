@@ -650,3 +650,13 @@ select:hover, input:hover { border-color: var(--line-strong); }
   html, body { overflow-x: clip; }
   .main-canvas, .canvas-card { max-width: 100%; }
 }
+
+.format-cards { display: grid; gap: 8px; margin-top: 10px; }
+.format-card { display: grid; gap: 3px; text-align: left; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2); color: var(--ink); cursor: pointer; }
+.format-card:hover { border-color: var(--accent, #6d5df6); }
+.format-card.selected { border-color: var(--accent, #6d5df6); box-shadow: 0 0 0 1px var(--accent, #6d5df6); background: var(--surface); }
+.format-card-head { display: flex; align-items: center; gap: 6px; }
+.format-card-head svg { margin-left: auto; }
+.format-ai-badge { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 999px; background: var(--accent, #6d5df6); color: #fff; }
+.format-card-blurb { font-size: 12px; color: var(--muted, #777); line-height: 1.35; }
+.format-card-meta { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--muted, #777); }

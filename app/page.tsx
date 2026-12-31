@@ -2,7 +2,11 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { countTokens } from "@/lib/chunking/chunker";
-import { formatDataset } from "@/lib/export/formatters";
+import { buildExportPreview, formatBytes, formatDataset } from "@/lib/export/formatters";
+import {
+  ALL_FORMATS, FORMAT_META, buildAllFormatsZip, deriveAllFormats,
+  emptyRowsByFormat, type RowsByFormat,
+} from "@/lib/export/allFormats";
 import { extractEpub } from "@/lib/parsers/epub";
 import { extractPdf } from "@/lib/parsers/pdf";
 import { SAMPLE_NAME, SAMPLE_PAGES, SAMPLE_PAGE_PROVENANCE } from "@/lib/sample";
@@ -127,18 +131,6 @@ function saveProviderKey(provider: ProviderName, key: string, stored: string): v
   window.dispatchEvent(new Event("datasetforge-keys-change"));
 }
 
-function rowsFromChunks(chunks: TextChunk[]): DatasetRow[] {
-  return chunks.map((chunk) => ({
-    id: chunk.id,
-    source: chunk.sourceName,
-    text: chunk.text,
-    tokenCount: chunk.tokenCount,
-    provenance: chunk.provenance,
-    qualityScore: chunk.quality?.score,
-    qualityReasons: chunk.quality?.reasons,
-  }));
-}
-
 function provenanceLabel(row: DatasetRow): string {
   const provenance = row.provenance;
   if (!provenance) return row.source;
@@ -171,7 +163,15 @@ export default function Home() {
   const [chunking, setChunking] = useState(initialChunking);
   const [format, setFormat] = useState<DatasetFormat>("pretraining");
   const [synthesisMode, setSynthesisMode] = useState<"offline" | "ai">("offline");
-  const [rows, setRows] = useState<DatasetRow[]>([]);
+  const [rowsByFormat, setRowsByFormat] = useState<RowsByFormat>(emptyRowsByFormat);
+  const [aiFormats, setAiFormats] = useState<DatasetFormat[]>([]);
+  const rows = rowsByFormat[format];
+  const setFormatRows = useCallback((target: DatasetFormat, next: DatasetRow[] | ((current: DatasetRow[]) => DatasetRow[])) => {
+    setRowsByFormat((current) => ({
+      ...current,
+      [target]: typeof next === "function" ? (next as (c: DatasetRow[]) => DatasetRow[])(current[target]) : next,
+    }));
+  }, []);
   const [search, setSearch] = useState("");
   const [minFilter, setMinFilter] = useState(0);
   const [maxFilter, setMaxFilter] = useState(Number.POSITIVE_INFINITY);
@@ -539,19 +539,11 @@ export default function Home() {
     setQuality(result.quality);
     setPiiFindings(result.piiFindings);
     setPage(0);
-    if (format === "pretraining") {
-      setRows(rowsFromChunks(result.chunks));
-      return;
-    }
-    setRows([]);
-  }, [format]);
-
-  const refreshOfflineRows = useCallback(async (selectedFormat: Exclude<DatasetFormat, "pretraining">) => {
-    const response = await runWorker({ type: "offline-rows", format: selectedFormat });
-    if (response.type !== "rows") throw new Error("The processing worker returned no generated rows.");
-    setRows(response.rows);
-    setPage(0);
-  }, [runWorker]);
+    // One upload → all formats derived at once from the same chunks.
+    // Cleaning/PII/chunking rebuilds regenerate every format (edits reset).
+    setRowsByFormat(deriveAllFormats(result.chunks));
+    setAiFormats([]);
+  }, []);
 
   const submitPipelineJob = useCallback(async (job: PipelineJob) => {
     setProcessing(true);
@@ -562,16 +554,13 @@ export default function Home() {
     if (response.type !== "result") throw new Error("The processing worker returned an unexpected response.");
       applyPipelineResult(response.result);
       if (response.result.errors.length) setError(response.result.errors.join("\n"));
-      if (format !== "pretraining" && synthesisMode === "offline") {
-        await refreshOfflineRows(format);
-      }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Local processing failed.");
     } finally {
       setProcessing(false);
       setProgress("");
     }
-  }, [applyPipelineResult, format, refreshOfflineRows, runWorker, synthesisMode]);
+  }, [applyPipelineResult, runWorker]);
 
   const scheduleRebuild = (nextCleaning: CleaningConfig, nextChunking: ChunkConfig) => {
     if (rebuildTimerRef.current !== null) window.clearTimeout(rebuildTimerRef.current);
@@ -674,9 +663,6 @@ export default function Home() {
           setPendingFiles((current) => current.filter((item) => item.id !== pendingFile.id));
         }
       }
-      if (format !== "pretraining" && synthesisMode === "offline") {
-        await refreshOfflineRows(format);
-      }
       if (failures.length) setError(failures.join("\n"));
     } catch (reason) {
       failures.push(reason instanceof Error ? reason.message : "Could not finish processing the selected files.");
@@ -763,34 +749,26 @@ export default function Home() {
     if (sources.length) scheduleRebuild(cleaning, next);
   };
 
-  const changeFormat = async (nextFormat: DatasetFormat) => {
+  const changeFormat = (nextFormat: DatasetFormat) => {
+    // Instant: every format was derived from the same chunks at upload
+    // time. No re-upload, no re-extraction, no worker round-trip.
     setFormat(nextFormat);
     setPage(0);
     setExpandedRow(null);
     setError("");
-    if (nextFormat === "pretraining") {
-      setRows(rowsFromChunks(chunks));
-    } else if (synthesisMode === "offline") {
-      try {
-        await refreshOfflineRows(nextFormat);
-      } catch (reason) {
-        setError(reason instanceof Error ? reason.message : "Could not generate offline rows.");
-      }
-    } else {
-      setRows([]);
-    }
   };
 
-  const changeSynthesisMode = async (mode: "offline" | "ai") => {
+  const changeSynthesisMode = (mode: "offline" | "ai") => {
     setSynthesisMode(mode);
-    setRows([]);
-    if (mode === "offline" && format !== "pretraining") {
-      try {
-        await refreshOfflineRows(format);
-      } catch (reason) {
-        setError(reason instanceof Error ? reason.message : "Could not generate offline rows.");
-      }
+    if (mode === "offline" && aiFormats.length) {
+      // Back to offline: regenerate instruction formats from chunks,
+      // discarding AI rows. Pretraining is untouched.
+      const derived = deriveAllFormats(chunks);
+      setRowsByFormat((current) => ({ ...current, alpaca: derived.alpaca, sharegpt: derived.sharegpt }));
+      setAiFormats([]);
     }
+    // Switching to AI keeps current rows until "Generate with AI" is
+    // pressed for the selected format only — never triple API calls.
   };
 
   const wait = (milliseconds: number, signal: AbortSignal) =>
@@ -815,7 +793,7 @@ export default function Home() {
     setSynthesizing(true);
     setSynthesisProgress(0);
     setError("");
-    setRows([]);
+    setFormatRows(format, []);
     const controller = new AbortController();
     abortRef.current = controller;
     const generated: DatasetRow[] = [];
@@ -865,9 +843,10 @@ export default function Home() {
           tokenCount: countTokens(row.text ?? `${row.instruction ?? ""} ${row.output ?? ""}`),
           provenance: chunks.find((chunk) => row.id === chunk.id || row.id.startsWith(`${chunk.id}-`))?.provenance,
         })));
-        setRows([...generated]);
+        setFormatRows(format, [...generated]);
         setSynthesisProgress(Math.round(((batch + 1) / batchCount) * 100));
       }
+      setAiFormats((current) => current.includes(format) ? current : [...current, format]);
       if (failedChunks) setError(`${failedChunks} chunk(s) could not be synthesized. The other rows were kept.`);
     } catch (reason) {
       if (!(reason instanceof DOMException && reason.name === "AbortError")) {
@@ -921,6 +900,27 @@ export default function Home() {
     }
   };
 
+  const downloadAllFormats = async () => {
+    try {
+      const blob = await buildAllFormatsZip({
+        rowsByFormat,
+        extension: exportType,
+        splits: splitEnabled ? {
+          seed: splitSeed,
+          ratios: {
+            train: splitPercents.train / 100,
+            validation: splitPercents.validation / 100,
+            test: splitPercents.test / 100,
+          },
+          threshold: cleaning.dedupThreshold ?? 0.5,
+        } : undefined,
+      });
+      downloadBlob(blob, "datasetforge-all-formats.zip");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not build the all-formats zip.");
+    }
+  };
+
   const downloadCard = () => {
     const file = buildDatasetCardFile(cardInput());
     downloadBlob(new Blob([file.content], { type: file.mimeType }), file.filename);
@@ -957,7 +957,7 @@ export default function Home() {
       if (response.type !== "result") throw new Error("The processing worker returned an unexpected response.");
       applyPipelineResult(response.result);
       // Restore exact rows (edits / synthesized rows) over the rebuild.
-      if (session.rows.length) setRows(session.rows);
+      if (session.rows.length) setFormatRows(session.format, session.rows);
       lastSavedSignatureRef.current = "";
       setSessionNotice("Saved session restored from this browser.");
     } catch (reason) {
@@ -998,7 +998,7 @@ export default function Home() {
   };
 
   const saveRow = (rowId: string) => {
-    setRows((current) => current.map((row) => row.id === rowId ? {
+    setFormatRows(format, (current) => current.map((row) => row.id === rowId ? {
       ...row,
       ...(format === "pretraining" ? { text: editDraft } : { output: editDraft }),
       conversations: row.conversations?.map((message) =>
@@ -1346,7 +1346,7 @@ export default function Home() {
                           </td>
                           <td className="table-actions">
                             <button className="remove-button" aria-label={`Delete row ${rowNumber}`} onClick={() => {
-                              setRows((current) => current.filter((item) => item.id !== row.id));
+                              setFormatRows(format, (current) => current.filter((item) => item.id !== row.id));
                               if (isExpanded) setExpandedRow(null);
                             }}>×</button>
                           </td>
@@ -1444,23 +1444,46 @@ export default function Home() {
             {inspectorTab === "export" && (
               <div className="tab-panel" role="tabpanel" aria-label="Export">
             <section className="card">
-              <div className="section-heading"><h2>Output format</h2></div>
-              <div className="segmented-control" role="group" aria-label="Output format">
-                {([
-                  ["pretraining", "Pretraining"],
-                  ["alpaca", "Alpaca"],
-                  ["sharegpt", "ShareGPT"],
-                ] as const).map(([value, label]) => (
-                  <button
-                    className={format === value ? "selected" : ""}
-                    key={value}
-                    disabled={processing || synthesizing}
-                    onClick={() => void changeFormat(value)}
-                  >{label}</button>
-                ))}
+              <div className="section-heading"><h2>Output formats</h2></div>
+              <p className="saved-data-note">
+                All three formats are generated from your one upload — pick
+                any of them, switching is instant. Edits apply to the
+                selected format only.
+              </p>
+              <div className="format-cards" role="group" aria-label="Output format">
+                {ALL_FORMATS.map((value) => {
+                  const formatRows = rowsByFormat[value];
+                  const size = buildExportPreview(formatRows, value, exportType, 0);
+                  return (
+                    <button
+                      key={value}
+                      className={`format-card${format === value ? " selected" : ""}`}
+                      aria-pressed={format === value}
+                      disabled={processing || synthesizing}
+                      onClick={() => changeFormat(value)}
+                    >
+                      <span className="format-card-head">
+                        <strong>{FORMAT_META[value].label}</strong>
+                        {aiFormats.includes(value) && <span className="format-ai-badge">AI</span>}
+                        {format === value && <Check size={14} aria-hidden="true" />}
+                      </span>
+                      <span className="format-card-blurb">{FORMAT_META[value].blurb}</span>
+                      <span className="format-card-meta">
+                        {formatRows.length.toLocaleString()} rows · {size.sizeIsEstimate ? "~" : ""}{formatBytes(size.estimatedBytes)} .{exportType}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
               <button className="button preview-card-button" disabled={!rows.length} onClick={() => setPreviewOpen(true)}>
-                <Eye size={15} /> Preview output before downloading
+                <Eye size={15} /> Preview {formatLabel} before downloading
+              </button>
+              <button
+                className="button button-primary preview-card-button"
+                disabled={!ALL_FORMATS.some((value) => rowsByFormat[value].length)}
+                onClick={() => void downloadAllFormats()}
+              >
+                <Archive size={15} /> Download all formats (.zip{splitEnabled ? ", with splits" : ""})
               </button>
             </section>
 
@@ -1602,8 +1625,8 @@ export default function Home() {
               <section className="card synthesis-section">
                 <div className="section-heading"><h2>Synthesis</h2></div>
                 <div className="segmented-control synthesis-toggle" role="group" aria-label="Synthesis mode">
-                  <button className={synthesisMode === "offline" ? "selected" : ""} disabled={processing || synthesizing} onClick={() => void changeSynthesisMode("offline")}>Offline</button>
-                  <button className={synthesisMode === "ai" ? "selected" : ""} disabled={processing || synthesizing} onClick={() => void changeSynthesisMode("ai")}>AI Synthesis</button>
+                  <button className={synthesisMode === "offline" ? "selected" : ""} disabled={processing || synthesizing} onClick={() => changeSynthesisMode("offline")}>Offline</button>
+                  <button className={synthesisMode === "ai" ? "selected" : ""} disabled={processing || synthesizing} onClick={() => changeSynthesisMode("ai")}>AI Synthesis</button>
                 </div>
                 <p className="muted-note">{synthesisMode === "offline" ? "Heading-based · runs locally" : "BYOK / free tier · sends chunks only"}</p>
                 {synthesisMode === "ai" && (
@@ -1702,7 +1725,7 @@ export default function Home() {
         extension={exportType}
         onClose={() => setPreviewOpen(false)}
         onExport={exportRows}
-        onFormatChange={(nextFormat) => void changeFormat(nextFormat)}
+        onFormatChange={changeFormat}
         onExtensionChange={setExportType}
       />
 
