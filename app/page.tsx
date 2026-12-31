@@ -7,6 +7,7 @@ import { extractEpub } from "@/lib/parsers/epub";
 import { extractPdf } from "@/lib/parsers/pdf";
 import { SAMPLE_NAME, SAMPLE_PAGES, SAMPLE_PAGE_PROVENANCE } from "@/lib/sample";
 import { PendingRequests } from "@/lib/worker/pending";
+import { WORKER_START_TIMEOUT_MS, retryDelayMs, workerStartError } from "@/lib/worker/startup";
 import { PiiReview } from "@/app/components/PiiReview";
 import { ExportPreview } from "@/app/components/ExportPreview";
 import { splitRows } from "@/lib/export/splits";
@@ -227,6 +228,8 @@ export default function Home() {
   const workerRef = useRef<Worker | null>(null);
   const workerReadyRef = useRef<Promise<void> | null>(null);
   const spawnWorkerRef = useRef<(() => void) | null>(null);
+  const workerIsReadyRef = useRef(false);
+  const [workerFailed, setWorkerFailed] = useState(false);
   const pendingRef = useRef<PendingRequests<PipelineReply> | null>(null);
   if (!pendingRef.current) {
     pendingRef.current = new PendingRequests<PipelineReply>(120_000, () => {
@@ -234,6 +237,7 @@ export default function Home() {
       workerRef.current?.terminate();
       workerRef.current = null;
       workerReadyRef.current = null;
+      workerIsReadyRef.current = false;
       spawnWorkerRef.current?.();
     });
   }
@@ -252,31 +256,85 @@ export default function Home() {
   useEffect(() => {
     const pendingRequests = pendingRef.current!;
     let disposed = false;
+    let retryTimer = 0;
 
     const spawnWorker = () => {
       if (disposed) return;
-      let worker: Worker;
-      try {
-        worker = new Worker(new URL("../workers/pipeline.worker.ts", import.meta.url), {
-          type: "module",
-        });
-      } catch (reason) {
-        const message = reason instanceof Error ? reason.message : "Could not start the local processing worker.";
-        window.setTimeout(() => setError(message), 0);
-        return;
-      }
-      workerRef.current = worker;
-      let readyTimer = 0;
+      setWorkerFailed(false);
+      // One deferred spans all startup attempts: jobs waiting on readiness
+      // survive a slow first compile instead of failing with it.
+      let resolveReady!: () => void;
+      let rejectReady!: (reason: Error) => void;
       workerReadyRef.current = new Promise<void>((resolve, reject) => {
-        readyTimer = window.setTimeout(() => {
-          reject(new Error("The local processing worker did not start within 20s. Reload the page to retry."));
-          failWorker(new Error("The local processing worker did not start within 20s. Reload the page to retry."));
-        }, 20_000);
+        resolveReady = resolve;
+        rejectReady = reject;
+      });
+      workerReadyRef.current.catch(() => {});
+
+      const attempt = (attemptIndex: number) => {
+        if (disposed) return;
+        let worker: Worker;
+        try {
+          worker = new Worker(new URL("../workers/pipeline.worker.ts", import.meta.url), {
+            type: "module",
+          });
+        } catch {
+          scheduleRetry(attemptIndex);
+          return;
+        }
+        workerRef.current = worker;
+        let ready = false;
+        const readyTimer = window.setTimeout(() => {
+          if (!ready) failAttempt(new Error("worker start timed out"));
+        }, WORKER_START_TIMEOUT_MS);
+
+        const failAttempt = (failure: Error) => {
+          window.clearTimeout(readyTimer);
+          worker.terminate();
+          if (workerRef.current === worker) workerRef.current = null;
+          if (!ready) {
+            // Startup failure: retry quietly; surface only when exhausted.
+            scheduleRetry(attemptIndex);
+            return;
+          }
+          // Crash after a successful start.
+          workerIsReadyRef.current = false;
+          if (workerReadyRef.current) workerReadyRef.current = null;
+          pendingRequests.rejectAll(failure);
+          setWorkerFailed(true);
+          setError(failure.message);
+          setProcessing(false);
+          setProgress("");
+        };
+
+        function scheduleRetry(failedAttempt: number) {
+          const delay = retryDelayMs(failedAttempt);
+          if (delay === null) {
+            const failure = workerStartError();
+            workerReadyRef.current = null;
+            rejectReady(failure);
+            pendingRequests.rejectAll(failure);
+            setWorkerFailed(true);
+            setError(failure.message);
+            setProcessing(false);
+            setProgress("");
+            return;
+          }
+          setProgress("Starting local processing…");
+          retryTimer = window.setTimeout(() => attempt(failedAttempt + 1), delay);
+        }
+
         worker.onmessage = (event: MessageEvent<PipelineResponse>) => {
           const response = event.data;
           if (response.type === "ready") {
+            ready = true;
+            workerIsReadyRef.current = true;
             window.clearTimeout(readyTimer);
-            resolve();
+            // A successful (re)start clears any stale worker error.
+            setWorkerFailed(false);
+            setError((current) =>
+              current.includes("local processing worker") ? "" : current);
+            resolveReady();
             return;
           }
           if (response.type === "progress") {
@@ -290,47 +348,46 @@ export default function Home() {
             pendingRequests.resolve(response.requestId, response);
           }
         };
-      });
-      // Avoid unhandled rejection if no job is waiting when startup fails.
-      workerReadyRef.current.catch(() => {});
-      const failWorker = (failure: Error) => {
-        window.clearTimeout(readyTimer);
-        worker.terminate();
-        if (workerRef.current === worker) {
-          workerRef.current = null;
-          workerReadyRef.current = null;
-        }
-        pendingRequests.rejectAll(failure);
-        setError(failure.message);
-        setProcessing(false);
-        setProgress("");
+        worker.onerror = (event) => {
+          event.preventDefault();
+          const message = event.error instanceof Error ? event.error.message : event.message;
+          failAttempt(new Error(message || "The local processing worker stopped unexpectedly."));
+        };
+        worker.onmessageerror = () => {
+          failAttempt(new Error("Could not read a message from the local processing worker."));
+        };
       };
-      worker.onerror = (event) => {
-        event.preventDefault();
-        const message = event.error instanceof Error ? event.error.message : event.message;
-        failWorker(new Error(message || "The local processing worker stopped unexpectedly."));
-      };
-      worker.onmessageerror = () => {
-        failWorker(new Error("Could not read a message from the local processing worker."));
-      };
+
+      attempt(0);
     };
 
     spawnWorkerRef.current = spawnWorker;
     spawnWorker();
     return () => {
       disposed = true;
+      window.clearTimeout(retryTimer);
       spawnWorkerRef.current = null;
       workerRef.current?.terminate();
       workerRef.current = null;
       workerReadyRef.current = null;
+      workerIsReadyRef.current = false;
       pendingRequests.rejectAll(new Error("The local processing worker was stopped."));
     };
+  }, []);
+
+  const retryWorker = useCallback(() => {
+    setError("");
+    setWorkerFailed(false);
+    workerRef.current?.terminate();
+    workerRef.current = null;
+    workerIsReadyRef.current = false;
+    spawnWorkerRef.current?.();
   }, []);
 
   const runWorker = useCallback(async (job: PipelineJob): Promise<PipelineReply> => {
     if (!workerRef.current) spawnWorkerRef.current?.();
     if (!workerReadyRef.current) {
-      throw new Error("The local processing worker is not available. Reload the page to retry.");
+      throw workerStartError();
     }
     await workerReadyRef.current;
     const worker = workerRef.current;
@@ -375,6 +432,9 @@ export default function Home() {
     if (sessionSignature === lastSavedSignatureRef.current) return;
     const timer = window.setTimeout(() => {
       void (async () => {
+        // Background autosave must never spawn the worker or surface a
+        // startup error; if it is not ready yet, the next change retries.
+        if (!workerIsReadyRef.current) return;
         try {
           const response = await runWorker({ type: "snapshot" });
           if (response.type !== "snapshot" || !response.sources.length) return;
@@ -1048,7 +1108,7 @@ export default function Home() {
             deduplicates, and scrubs PII — entirely in your browser — then shows
             you exactly where every row came from.
           </p>
-          {error && <div className="error-message" role="alert">{error}<button onClick={() => setError("")} aria-label="Dismiss error">×</button></div>}
+          {error && <div className="error-message" role="alert">{error}{workerFailed && <button className="button" onClick={retryWorker}>Retry worker</button>}<button onClick={() => setError("")} aria-label="Dismiss error">×</button></div>}
           <div
             className={`dropzone${dragging ? " is-dragging" : ""}`}
             onDragOver={(event) => { event.preventDefault(); setDragging(true); }}
@@ -1243,7 +1303,7 @@ export default function Home() {
               </div>
 
               {processing && <div className="processing-line" role="status"><span className="spinner" aria-hidden="true" />{progress}</div>}
-              {error && <div className="error-message" role="alert">{error}<button onClick={() => setError("")} aria-label="Dismiss error">×</button></div>}
+              {error && <div className="error-message" role="alert">{error}{workerFailed && <button className="button" onClick={retryWorker}>Retry worker</button>}<button onClick={() => setError("")} aria-label="Dismiss error">×</button></div>}
 
               <div className="table-scroll">
                 <table className="dataset-table">

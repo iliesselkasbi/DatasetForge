@@ -259,8 +259,8 @@
       }
     },
     "runtime": {
-      "chunks1000Ms": 182,
-      "chunks5000Ms": 473
+      "chunks1000Ms": 102,
+      "chunks5000Ms": 502
     }
   },
   "quality": {
@@ -292,9 +292,9 @@
   "perf": {
     "pages10Ms": 69,
     "pages10Chunks": 10,
-    "pages100Ms": 250,
+    "pages100Ms": 241,
     "pages100Chunks": 100
   },
-  "generatedAt": "2026-12-31T00:09:06.220Z",
+  "generatedAt": "2026-12-31T00:20:33.060Z",
   "methodology": "Synthetic deterministic corpora from evals/corpus.ts; see EVALS.md for limits. OCR CER from headless-Chromium ticket-0 run recorded in EVALS.md."
 }
