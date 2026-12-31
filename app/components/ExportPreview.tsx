@@ -20,7 +20,17 @@ interface ExportPreviewProps {
   splits?: Record<SplitName, DatasetRow[]> | null;
   onClose: () => void;
   onExport: () => void;
+  /** Switch dataset format from inside the preview; syncs with sidebar state. */
+  onFormatChange?: (format: DatasetFormat) => void;
+  /** Switch file type from inside the preview; syncs with topbar state. */
+  onExtensionChange?: (extension: ExportExtension) => void;
 }
+
+const FORMAT_OPTIONS: { value: DatasetFormat; label: string }[] = [
+  { value: "pretraining", label: "Pretraining" },
+  { value: "alpaca", label: "Alpaca" },
+  { value: "sharegpt", label: "ShareGPT" },
+];
 
 const PREVIEW_ROWS = 5;
 
@@ -70,6 +80,8 @@ export function ExportPreview({
   splits,
   onClose,
   onExport,
+  onFormatChange,
+  onExtensionChange,
 }: ExportPreviewProps) {
   const [view, setView] = useState<"pretty" | "raw">("pretty");
   const [splitTab, setSplitTab] = useState<"all" | SplitName>("all");
@@ -153,6 +165,42 @@ export function ExportPreview({
             {preview.sizeIsEstimate ? " estimated" : ""}
           </span>
         </div>
+
+        {(onFormatChange || onExtensionChange) && (
+          <div className="preview-format-bar">
+            {onFormatChange && (
+              <div
+                className="segmented-control preview-format-toggle"
+                role="group"
+                aria-label="Dataset format"
+              >
+                {FORMAT_OPTIONS.map((option) => (
+                  <button
+                    key={option.value}
+                    className={format === option.value ? "selected" : ""}
+                    aria-pressed={format === option.value}
+                    onClick={() => onFormatChange(option.value)}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+            )}
+            {onExtensionChange && (
+              <select
+                aria-label="Export file type"
+                value={extension}
+                onChange={(event) =>
+                  onExtensionChange(event.target.value as ExportExtension)
+                }
+              >
+                <option value="jsonl">.jsonl</option>
+                <option value="json">.json</option>
+                <option value="csv">.csv</option>
+              </select>
+            )}
+          </div>
+        )}
 
         {preview.rowCount === 0 ? (
           <p className="preview-empty">

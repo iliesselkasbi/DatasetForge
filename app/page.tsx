@@ -189,6 +189,7 @@ export default function Home() {
   const [exportType, setExportType] = useState<"jsonl" | "json" | "csv">("jsonl");
   const [showAiSettings, setShowAiSettings] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [inspectorTab, setInspectorTab] = useState<"review" | "export" | "settings">("review");
   const [splitEnabled, setSplitEnabled] = useState(false);
   const [splitPercents, setSplitPercents] = useState({ train: 90, validation: 5, test: 5 });
   const [splitSeed, setSplitSeed] = useState(42);
@@ -1133,9 +1134,9 @@ export default function Home() {
         </section>
       ) : (
         <div className="workspace">
-          <aside className="sidebar">
-            <section className="card">
-              <div className="section-heading"><h2>Sources</h2><span>{sources.length}</span></div>
+          <section className="main-canvas" aria-label="Dataset inspector">
+            <section className="sources-bar" aria-label="Sources">
+              <div className="sources-label"><h2>Sources</h2><span>{sources.length}</span></div>
               <ul className="source-list">
                 {pendingFiles.map((file) => (
                   <li className="source-item" key={file.id}>
@@ -1190,230 +1191,16 @@ export default function Home() {
             </section>
 
             {quality && (
-              <section className="card quality-report" aria-label="Quality report">
-                <div className="section-heading"><h2>Quality report</h2></div>
-                <dl className="stat-grid">
-                  <div className="stat-tile"><dt>Mean chunk quality</dt><dd>{quality.totals.meanQualityScore.toFixed(2)}</dd></div>
-                  <div className="stat-tile"><dt>Chunks produced</dt><dd>{quality.totals.chunksProduced.toLocaleString()}</dd></div>
-                  <div className="stat-tile"><dt>Pages extracted</dt><dd>{quality.totals.pagesExtracted.toLocaleString()} <small>({quality.totals.ocrPages.toLocaleString()} OCR)</small></dd></div>
-                  <div className="stat-tile"><dt>PII redacted</dt><dd>{quality.totals.piiRedactions.toLocaleString()} <small>/ {quality.totals.piiFound.toLocaleString()} found</small></dd></div>
-                  <div className="stat-tile"><dt>Characters kept</dt><dd>{quality.totals.charactersIn ? Math.round((quality.totals.charactersCleaned / quality.totals.charactersIn) * 100) : 100}% <small>{quality.totals.charactersIn.toLocaleString()} → {quality.totals.charactersCleaned.toLocaleString()}</small></dd></div>
-                  <div className="stat-tile"><dt>Duplicates removed</dt><dd>{quality.totals.duplicatesRemoved.toLocaleString()}</dd></div>
-                  <div className="stat-tile"><dt>Header/footer lines</dt><dd>{quality.totals.headerFooterLinesRemoved.toLocaleString()} <small>removed</small></dd></div>
-                  <div className="stat-tile"><dt>Low-quality / dropped</dt><dd>{quality.totals.lowQualityChunks.toLocaleString()} <small>/ {quality.totals.chunksDroppedBelowMin.toLocaleString()} below min</small></dd></div>
-                </dl>
-                <div className="histogram-wrap">
-                  <span>Chunk quality distribution</span>
-                  <div className="quality-histogram" role="img" aria-label={`Quality score histogram: ${quality.scoreHistogram.join(", ")} chunks per decile`}>
-                    {quality.scoreHistogram.map((count, bucket) => (
-                      <span
-                        key={bucket}
-                        title={`Score ${(bucket / 10).toFixed(1)}–${((bucket + 1) / 10).toFixed(1)}: ${count} chunks`}
-                        style={{ height: `${Math.max(7, (count / Math.max(1, ...quality.scoreHistogram)) * 100)}%` }}
-                      />
-                    ))}
-                  </div>
-                  <div className="histogram-axis"><span>0.0</span><span>0.5</span><span>1.0</span></div>
-                </div>
-                {quality.sources.map((source) => (
-                  <details className="quality-source" key={source.sourceId}>
-                    <summary>{source.sourceName}</summary>
-                    <p>
-                      {source.pagesExtracted} pages ({source.ocrPages} OCR) · {source.charactersIn.toLocaleString()} → {source.charactersCleaned.toLocaleString()} chars · {source.chunksProduced} chunks · {source.duplicatesRemoved} dupes · {source.chunksDroppedBelowMin} dropped · {source.piiRedactions} PII
-                    </p>
-                  </details>
-                ))}
-              </section>
+              <div className="stat-strip" aria-label="Quality summary">
+                <span><strong>{quality.totals.meanQualityScore.toFixed(2)}</strong> mean quality</span>
+                <span><strong>{quality.totals.chunksProduced.toLocaleString()}</strong> chunks</span>
+                <span><strong>{quality.totals.pagesExtracted.toLocaleString()}</strong> pages{quality.totals.ocrPages ? ` (${quality.totals.ocrPages} OCR)` : ""}</span>
+                <span><strong>{quality.totals.piiRedactions.toLocaleString()}/{quality.totals.piiFound.toLocaleString()}</strong> PII redacted</span>
+                <span><strong>{quality.totals.duplicatesRemoved.toLocaleString()}</strong> dupes removed</span>
+                <button className="text-link" onClick={() => setInspectorTab("review")}>Quality details</button>
+              </div>
             )}
 
-            <PiiReview
-              findings={piiFindings}
-              disabled={processing || synthesizing}
-              onToggle={togglePiiFinding}
-              onBulk={bulkPii}
-            />
-
-            <section className="card">
-              <div className="section-heading"><h2>Output format</h2></div>
-              <div className="segmented-control" role="group" aria-label="Output format">
-                {([
-                  ["pretraining", "Pretraining"],
-                  ["alpaca", "Alpaca"],
-                  ["sharegpt", "ShareGPT"],
-                ] as const).map(([value, label]) => (
-                  <button
-                    className={format === value ? "selected" : ""}
-                    key={value}
-                    disabled={processing || synthesizing}
-                    onClick={() => void changeFormat(value)}
-                  >{label}</button>
-                ))}
-              </div>
-              <button className="button preview-card-button" disabled={!rows.length} onClick={() => setPreviewOpen(true)}>
-                <Eye size={15} /> Preview output before downloading
-              </button>
-              <div className="section-heading" style={{ marginTop: 18 }}><h2>Chunking</h2></div>
-              <label className="number-field">Target tokens
-                <input
-                  type="number"
-                  min="1"
-                  step="1"
-                  value={chunking.targetTokens}
-                  disabled={processing || synthesizing}
-                  onChange={(event) => {
-                    const value = Number(event.target.value);
-                    if (Number.isFinite(value) && value >= 1) updateChunking("targetTokens", value);
-                  }}
-                />
-              </label>
-              <label className="number-field">Overlap
-                <input
-                  type="number"
-                  min="0"
-                  step="1"
-                  value={chunking.overlapTokens}
-                  disabled={processing || synthesizing}
-                  onChange={(event) => {
-                    const value = Number(event.target.value);
-                    if (Number.isFinite(value) && value >= 0) updateChunking("overlapTokens", value);
-                  }}
-                />
-              </label>
-            </section>
-
-            <section className="card" aria-label="Train validation test splits">
-              <div className="section-heading"><h2>Splits & dataset card</h2></div>
-              <label className="check-row">
-                <input type="checkbox" checked={splitEnabled} disabled={!rows.length}
-                  onChange={(event) => setSplitEnabled(event.target.checked)} />
-                Split into train / validation / test
-              </label>
-              <p className="saved-data-note">
-                Seeded and reproducible. Near-duplicate clusters never straddle
-                splits, so near-copies can&apos;t leak from train into test and
-                inflate your eval.
-              </p>
-              {splitEnabled && (
-                <>
-                  <div className="split-ratios">
-                    {(["train", "validation", "test"] as const).map((name) => (
-                      <label className="number-field" key={name}>
-                        {name === "validation" ? "Val" : name[0].toUpperCase() + name.slice(1)} %
-                        <input type="number" min="0" max="100" step="1"
-                          aria-label={`${name} percent`}
-                          value={splitPercents[name]}
-                          onChange={(event) => {
-                            const value = Math.min(100, Math.max(0, Number(event.target.value) || 0));
-                            setSplitPercents((current) => ({ ...current, [name]: value }));
-                          }} />
-                      </label>
-                    ))}
-                  </div>
-                  <label className="number-field">Seed
-                    <input type="number" step="1" value={splitSeed}
-                      onChange={(event) => setSplitSeed(Math.trunc(Number(event.target.value) || 0))} />
-                  </label>
-                  {splits ? (
-                    <>
-                      <div className="split-counts" aria-label="Split row counts">
-                        {(["train", "validation", "test"] as const).map((name) => (
-                          <div className="split-count" key={name}>
-                            <strong>{splits.counts[name].toLocaleString()}</strong>
-                            <span>{name}</span>
-                          </div>
-                        ))}
-                      </div>
-                      <p className="saved-data-note">
-                        {splits.clusterCount.toLocaleString()} near-duplicate clusters kept intact · seed {splits.seed}
-                      </p>
-                      {splits.warnings.map((warning) => (
-                        <p className="split-warning" key={warning} role="status">{warning}</p>
-                      ))}
-                    </>
-                  ) : (
-                    <p className="split-warning" role="status">Ratios must sum to more than 0.</p>
-                  )}
-                  <label className="number-field">Dataset license (required for the card)
-                    <input type="text" placeholder="e.g. cc-by-4.0, mit, other"
-                      value={license} onChange={(event) => setLicense(event.target.value)} />
-                  </label>
-                  <button className="button preview-card-button" disabled={!splits} onClick={() => setCardOpen(true)}>
-                    <Eye size={15} /> Preview dataset card
-                  </button>
-                  <button className="button button-primary preview-card-button" disabled={!splits}
-                    onClick={() => void downloadSplitZip()}>
-                    <Archive size={15} /> Download HF zip (splits + card)
-                  </button>
-                  <button className="button preview-card-button" disabled={!rows.length} onClick={downloadCard}>
-                    <Download size={15} /> Download card only (.md)
-                  </button>
-                </>
-              )}
-            </section>
-
-            <section className="card" aria-label="Saved session">
-              <div className="section-heading"><h2>Saved session</h2></div>
-              <p className="saved-data-note">
-                Your workspace auto-saves to this browser&apos;s IndexedDB so a
-                refresh doesn&apos;t lose it. Nothing is stored on a server.
-              </p>
-              <button className="button preview-card-button danger-link" onClick={() => void clearSavedData()}>
-                <Trash2 size={15} /> Clear saved data
-              </button>
-            </section>
-
-            <details className="card cleaning-details" open>
-              <summary>Cleaning rules</summary>
-              <div className="cleaning-body">
-                <label className="check-row"><input type="checkbox" checked={cleaning.removeHeaders} disabled={processing || synthesizing} onChange={(event) => updateCleaning("removeHeaders", event.target.checked)} /> Remove headers/footers</label>
-                <label className="check-row"><input type="checkbox" checked={cleaning.dehyphenate} disabled={processing || synthesizing} onChange={(event) => updateCleaning("dehyphenate", event.target.checked)} /> De-hyphenate</label>
-                <label className="check-row"><input type="checkbox" checked={cleaning.deduplicate} disabled={processing || synthesizing} onChange={(event) => updateCleaning("deduplicate", event.target.checked)} /> Deduplicate</label>
-                <label className="check-row"><input type="checkbox" checked={cleaning.scrubPii} disabled={processing || synthesizing} onChange={(event) => updateCleaning("scrubPii", event.target.checked)} /> Scrub PII</label>
-                <label className="check-row"><input type="checkbox" checked={cleaning.removeUrls} disabled={processing || synthesizing} onChange={(event) => updateCleaning("removeUrls", event.target.checked)} /> Remove URLs</label>
-                <label className="number-field" title="Near-duplicate Jaccard threshold. Lower removes more (eval: 0.5 balances precision/recall on planted clusters; see EVALS.md).">
-                  Dedup threshold {(cleaning.dedupThreshold ?? 0.5).toFixed(2)}
-                  <input
-                    type="range" min="0.3" max="0.9" step="0.05"
-                    value={cleaning.dedupThreshold ?? 0.5}
-                    disabled={processing || synthesizing || !cleaning.deduplicate}
-                    onChange={(event) => {
-                      const next = { ...cleaning, dedupThreshold: Number(event.target.value) };
-                      setCleaning(next);
-                      if (sources.length) scheduleRebuild(next, chunking);
-                    }}
-                  />
-                </label>
-                <label className="number-field">Min tokens
-                  <input type="number" min="0" step="1" value={chunking.minTokens} disabled={processing || synthesizing} onChange={(event) => {
-                    const value = Number(event.target.value);
-                    if (Number.isFinite(value) && value >= 0) updateChunking("minTokens", value);
-                  }} />
-                </label>
-              </div>
-            </details>
-
-            {format !== "pretraining" && (
-              <section className="card synthesis-section">
-                <div className="section-heading"><h2>Synthesis</h2></div>
-                <div className="segmented-control synthesis-toggle" role="group" aria-label="Synthesis mode">
-                  <button className={synthesisMode === "offline" ? "selected" : ""} disabled={processing || synthesizing} onClick={() => void changeSynthesisMode("offline")}>Offline</button>
-                  <button className={synthesisMode === "ai" ? "selected" : ""} disabled={processing || synthesizing} onClick={() => void changeSynthesisMode("ai")}>AI Synthesis</button>
-                </div>
-                <p className="muted-note">{synthesisMode === "offline" ? "Heading-based · runs locally" : "BYOK / free tier · sends chunks only"}</p>
-                {synthesisMode === "ai" && (
-                  <div className="ai-actions">
-                    <button className="text-link" onClick={() => setShowAiSettings(true)}>API key & model</button>
-                    <button className="button button-primary" disabled={synthesizing || processing || !chunks.length} onClick={() => void synthesize()}>
-                      {synthesizing ? `Synthesizing ${synthesisProgress}%` : "Generate with AI"}
-                    </button>
-                    {synthesizing && <button className="text-link" onClick={() => abortRef.current?.abort()}>Cancel</button>}
-                  </div>
-                )}
-              </section>
-            )}
-          </aside>
-
-          <section className="main-canvas" aria-label="Dataset inspector">
             <div className="canvas-card">
               <div className="inspector-toolbar">
                 <div>
@@ -1525,6 +1312,265 @@ export default function Home() {
               </footer>
             </div>
           </section>
+          <aside className="inspector" aria-label="Review, export and settings">
+            <div className="inspector-tabs" role="tablist" aria-label="Inspector">
+              {([
+                ["review", "Review"],
+                ["export", "Export"],
+                ["settings", "Settings"],
+              ] as const).map(([value, label]) => (
+                <button
+                  key={value}
+                  role="tab"
+                  aria-selected={inspectorTab === value}
+                  className={inspectorTab === value ? "selected" : ""}
+                  onClick={() => setInspectorTab(value)}
+                >
+                  {label}
+                  {value === "review" && piiFindings.length > 0 && (
+                    <span className="tab-badge">{piiFindings.length}</span>
+                  )}
+                </button>
+              ))}
+            </div>
+            {inspectorTab === "review" && (
+              <div className="tab-panel" role="tabpanel" aria-label="Review">
+            {quality && (
+              <section className="card quality-report" aria-label="Quality report">
+                <div className="section-heading"><h2>Quality report</h2></div>
+                <dl className="stat-grid">
+                  <div className="stat-tile"><dt>Mean chunk quality</dt><dd>{quality.totals.meanQualityScore.toFixed(2)}</dd></div>
+                  <div className="stat-tile"><dt>Chunks produced</dt><dd>{quality.totals.chunksProduced.toLocaleString()}</dd></div>
+                  <div className="stat-tile"><dt>Pages extracted</dt><dd>{quality.totals.pagesExtracted.toLocaleString()} <small>({quality.totals.ocrPages.toLocaleString()} OCR)</small></dd></div>
+                  <div className="stat-tile"><dt>PII redacted</dt><dd>{quality.totals.piiRedactions.toLocaleString()} <small>/ {quality.totals.piiFound.toLocaleString()} found</small></dd></div>
+                  <div className="stat-tile"><dt>Characters kept</dt><dd>{quality.totals.charactersIn ? Math.round((quality.totals.charactersCleaned / quality.totals.charactersIn) * 100) : 100}% <small>{quality.totals.charactersIn.toLocaleString()} → {quality.totals.charactersCleaned.toLocaleString()}</small></dd></div>
+                  <div className="stat-tile"><dt>Duplicates removed</dt><dd>{quality.totals.duplicatesRemoved.toLocaleString()}</dd></div>
+                  <div className="stat-tile"><dt>Header/footer lines</dt><dd>{quality.totals.headerFooterLinesRemoved.toLocaleString()} <small>removed</small></dd></div>
+                  <div className="stat-tile"><dt>Low-quality / dropped</dt><dd>{quality.totals.lowQualityChunks.toLocaleString()} <small>/ {quality.totals.chunksDroppedBelowMin.toLocaleString()} below min</small></dd></div>
+                </dl>
+                <div className="histogram-wrap">
+                  <span>Chunk quality distribution</span>
+                  <div className="quality-histogram" role="img" aria-label={`Quality score histogram: ${quality.scoreHistogram.join(", ")} chunks per decile`}>
+                    {quality.scoreHistogram.map((count, bucket) => (
+                      <span
+                        key={bucket}
+                        title={`Score ${(bucket / 10).toFixed(1)}–${((bucket + 1) / 10).toFixed(1)}: ${count} chunks`}
+                        style={{ height: `${Math.max(7, (count / Math.max(1, ...quality.scoreHistogram)) * 100)}%` }}
+                      />
+                    ))}
+                  </div>
+                  <div className="histogram-axis"><span>0.0</span><span>0.5</span><span>1.0</span></div>
+                </div>
+                {quality.sources.map((source) => (
+                  <details className="quality-source" key={source.sourceId}>
+                    <summary>{source.sourceName}</summary>
+                    <p>
+                      {source.pagesExtracted} pages ({source.ocrPages} OCR) · {source.charactersIn.toLocaleString()} → {source.charactersCleaned.toLocaleString()} chars · {source.chunksProduced} chunks · {source.duplicatesRemoved} dupes · {source.chunksDroppedBelowMin} dropped · {source.piiRedactions} PII
+                    </p>
+                  </details>
+                ))}
+              </section>
+            )}
+
+            <PiiReview
+              findings={piiFindings}
+              disabled={processing || synthesizing}
+              onToggle={togglePiiFinding}
+              onBulk={bulkPii}
+            />
+
+              </div>
+            )}
+            {inspectorTab === "export" && (
+              <div className="tab-panel" role="tabpanel" aria-label="Export">
+            <section className="card">
+              <div className="section-heading"><h2>Output format</h2></div>
+              <div className="segmented-control" role="group" aria-label="Output format">
+                {([
+                  ["pretraining", "Pretraining"],
+                  ["alpaca", "Alpaca"],
+                  ["sharegpt", "ShareGPT"],
+                ] as const).map(([value, label]) => (
+                  <button
+                    className={format === value ? "selected" : ""}
+                    key={value}
+                    disabled={processing || synthesizing}
+                    onClick={() => void changeFormat(value)}
+                  >{label}</button>
+                ))}
+              </div>
+              <button className="button preview-card-button" disabled={!rows.length} onClick={() => setPreviewOpen(true)}>
+                <Eye size={15} /> Preview output before downloading
+              </button>
+            </section>
+
+            <section className="card" aria-label="Train validation test splits">
+              <div className="section-heading"><h2>Splits & dataset card</h2></div>
+              <label className="check-row">
+                <input type="checkbox" checked={splitEnabled} disabled={!rows.length}
+                  onChange={(event) => setSplitEnabled(event.target.checked)} />
+                Split into train / validation / test
+              </label>
+              <p className="saved-data-note">
+                Seeded and reproducible. Near-duplicate clusters never straddle
+                splits, so near-copies can&apos;t leak from train into test and
+                inflate your eval.
+              </p>
+              {splitEnabled && (
+                <>
+                  <div className="split-ratios">
+                    {(["train", "validation", "test"] as const).map((name) => (
+                      <label className="number-field" key={name}>
+                        {name === "validation" ? "Val" : name[0].toUpperCase() + name.slice(1)} %
+                        <input type="number" min="0" max="100" step="1"
+                          aria-label={`${name} percent`}
+                          value={splitPercents[name]}
+                          onChange={(event) => {
+                            const value = Math.min(100, Math.max(0, Number(event.target.value) || 0));
+                            setSplitPercents((current) => ({ ...current, [name]: value }));
+                          }} />
+                      </label>
+                    ))}
+                  </div>
+                  <label className="number-field">Seed
+                    <input type="number" step="1" value={splitSeed}
+                      onChange={(event) => setSplitSeed(Math.trunc(Number(event.target.value) || 0))} />
+                  </label>
+                  {splits ? (
+                    <>
+                      <div className="split-counts" aria-label="Split row counts">
+                        {(["train", "validation", "test"] as const).map((name) => (
+                          <div className="split-count" key={name}>
+                            <strong>{splits.counts[name].toLocaleString()}</strong>
+                            <span>{name}</span>
+                          </div>
+                        ))}
+                      </div>
+                      <p className="saved-data-note">
+                        {splits.clusterCount.toLocaleString()} near-duplicate clusters kept intact · seed {splits.seed}
+                      </p>
+                      {splits.warnings.map((warning) => (
+                        <p className="split-warning" key={warning} role="status">{warning}</p>
+                      ))}
+                    </>
+                  ) : (
+                    <p className="split-warning" role="status">Ratios must sum to more than 0.</p>
+                  )}
+                  <label className="number-field">Dataset license (required for the card)
+                    <input type="text" placeholder="e.g. cc-by-4.0, mit, other"
+                      value={license} onChange={(event) => setLicense(event.target.value)} />
+                  </label>
+                  <button className="button preview-card-button" disabled={!splits} onClick={() => setCardOpen(true)}>
+                    <Eye size={15} /> Preview dataset card
+                  </button>
+                  <button className="button button-primary preview-card-button" disabled={!splits}
+                    onClick={() => void downloadSplitZip()}>
+                    <Archive size={15} /> Download HF zip (splits + card)
+                  </button>
+                  <button className="button preview-card-button" disabled={!rows.length} onClick={downloadCard}>
+                    <Download size={15} /> Download card only (.md)
+                  </button>
+                </>
+              )}
+            </section>
+
+              </div>
+            )}
+            {inspectorTab === "settings" && (
+              <div className="tab-panel" role="tabpanel" aria-label="Settings">
+            <section className="card">
+              <div className="section-heading"><h2>Chunking</h2></div>
+              <label className="number-field">Target tokens
+                <input
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={chunking.targetTokens}
+                  disabled={processing || synthesizing}
+                  onChange={(event) => {
+                    const value = Number(event.target.value);
+                    if (Number.isFinite(value) && value >= 1) updateChunking("targetTokens", value);
+                  }}
+                />
+              </label>
+              <label className="number-field">Overlap
+                <input
+                  type="number"
+                  min="0"
+                  step="1"
+                  value={chunking.overlapTokens}
+                  disabled={processing || synthesizing}
+                  onChange={(event) => {
+                    const value = Number(event.target.value);
+                    if (Number.isFinite(value) && value >= 0) updateChunking("overlapTokens", value);
+                  }}
+                />
+              </label>
+            </section>
+
+            <details className="card cleaning-details">
+              <summary>Cleaning rules</summary>
+              <div className="cleaning-body">
+                <label className="check-row"><input type="checkbox" checked={cleaning.removeHeaders} disabled={processing || synthesizing} onChange={(event) => updateCleaning("removeHeaders", event.target.checked)} /> Remove headers/footers</label>
+                <label className="check-row"><input type="checkbox" checked={cleaning.dehyphenate} disabled={processing || synthesizing} onChange={(event) => updateCleaning("dehyphenate", event.target.checked)} /> De-hyphenate</label>
+                <label className="check-row"><input type="checkbox" checked={cleaning.deduplicate} disabled={processing || synthesizing} onChange={(event) => updateCleaning("deduplicate", event.target.checked)} /> Deduplicate</label>
+                <label className="check-row"><input type="checkbox" checked={cleaning.scrubPii} disabled={processing || synthesizing} onChange={(event) => updateCleaning("scrubPii", event.target.checked)} /> Scrub PII</label>
+                <label className="check-row"><input type="checkbox" checked={cleaning.removeUrls} disabled={processing || synthesizing} onChange={(event) => updateCleaning("removeUrls", event.target.checked)} /> Remove URLs</label>
+                <label className="number-field" title="Near-duplicate Jaccard threshold. Lower removes more (eval: 0.5 balances precision/recall on planted clusters; see EVALS.md).">
+                  Dedup threshold {(cleaning.dedupThreshold ?? 0.5).toFixed(2)}
+                  <input
+                    type="range" min="0.3" max="0.9" step="0.05"
+                    value={cleaning.dedupThreshold ?? 0.5}
+                    disabled={processing || synthesizing || !cleaning.deduplicate}
+                    onChange={(event) => {
+                      const next = { ...cleaning, dedupThreshold: Number(event.target.value) };
+                      setCleaning(next);
+                      if (sources.length) scheduleRebuild(next, chunking);
+                    }}
+                  />
+                </label>
+                <label className="number-field">Min tokens
+                  <input type="number" min="0" step="1" value={chunking.minTokens} disabled={processing || synthesizing} onChange={(event) => {
+                    const value = Number(event.target.value);
+                    if (Number.isFinite(value) && value >= 0) updateChunking("minTokens", value);
+                  }} />
+                </label>
+              </div>
+            </details>
+
+            {format !== "pretraining" && (
+              <section className="card synthesis-section">
+                <div className="section-heading"><h2>Synthesis</h2></div>
+                <div className="segmented-control synthesis-toggle" role="group" aria-label="Synthesis mode">
+                  <button className={synthesisMode === "offline" ? "selected" : ""} disabled={processing || synthesizing} onClick={() => void changeSynthesisMode("offline")}>Offline</button>
+                  <button className={synthesisMode === "ai" ? "selected" : ""} disabled={processing || synthesizing} onClick={() => void changeSynthesisMode("ai")}>AI Synthesis</button>
+                </div>
+                <p className="muted-note">{synthesisMode === "offline" ? "Heading-based · runs locally" : "BYOK / free tier · sends chunks only"}</p>
+                {synthesisMode === "ai" && (
+                  <div className="ai-actions">
+                    <button className="text-link" onClick={() => setShowAiSettings(true)}>API key & model</button>
+                    <button className="button button-primary" disabled={synthesizing || processing || !chunks.length} onClick={() => void synthesize()}>
+                      {synthesizing ? `Synthesizing ${synthesisProgress}%` : "Generate with AI"}
+                    </button>
+                    {synthesizing && <button className="text-link" onClick={() => abortRef.current?.abort()}>Cancel</button>}
+                  </div>
+                )}
+              </section>
+            )}
+            <section className="saved-compact" aria-label="Saved session">
+              
+              <p className="saved-data-note">
+                Your workspace auto-saves to this browser&apos;s IndexedDB so a
+                refresh doesn&apos;t lose it. Nothing is stored on a server.
+              </p>
+              <button className="button preview-card-button danger-link" onClick={() => void clearSavedData()}>
+                <Trash2 size={15} /> Clear saved data
+              </button>
+            </section>
+
+              </div>
+            )}
+          </aside>
         </div>
       )}
 
@@ -1596,6 +1642,8 @@ export default function Home() {
         extension={exportType}
         onClose={() => setPreviewOpen(false)}
         onExport={exportRows}
+        onFormatChange={(nextFormat) => void changeFormat(nextFormat)}
+        onExtensionChange={setExportType}
       />
 
       <p className="sr-only" aria-live="polite">
